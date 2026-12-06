@@ -1,6 +1,8 @@
 //! Turning a Render into an RGB image: what is plotted, how it is scaled, and colormaps.
 
 use crate::engine::Render;
+use crate::transform::{self, Transform, Transformed};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Colormap {
@@ -210,10 +212,66 @@ pub enum ColourBy {
     Length,
     /// max |ci| of the best polynomial
     Height,
+    /// the transforms of the 1/residual^n picture (see `transform::Transform`)
+    Spectrum,
+    Autocorr,
+    Radon,
+    LogPolar,
 }
 
 impl ColourBy {
-    pub const ALL: [ColourBy; 4] = [ColourBy::Power, ColourBy::Log, ColourBy::Length, ColourBy::Height];
+    pub const ALL: [ColourBy; 8] = [
+        ColourBy::Power,
+        ColourBy::Log,
+        ColourBy::Length,
+        ColourBy::Height,
+        ColourBy::Spectrum,
+        ColourBy::Autocorr,
+        ColourBy::Radon,
+        ColourBy::LogPolar,
+    ];
+
+    /// The transform shown instead of the picture, if it's one.
+    pub fn transform(self) -> Option<Transform> {
+        match self {
+            ColourBy::Spectrum => Some(Transform::Spectrum),
+            ColourBy::Autocorr => Some(Transform::Autocorr),
+            ColourBy::Radon => Some(Transform::Radon),
+            ColourBy::LogPolar => Some(Transform::LogPolar),
+            _ => None,
+        }
+    }
+
+    /// What it shows, for a tooltip.
+    pub fn tip(self) -> &'static str {
+        match self {
+            ColourBy::Power => "Bright at the algebraic numbers: larger n makes them sharper points",
+            ColourBy::Log => "Shows the most structure, but blurrier",
+            ColourBy::Length => "How complicated the closest polynomial is: the sum of its coefficients' sizes",
+            ColourBy::Height => "The size of the closest polynomial's largest coefficient",
+            ColourBy::Spectrum => {
+                "The picture's 2D Fourier transform (the log of its size): which directions and spacings\n\
+                 of stripes make up the picture. The centre is the coarsest detail and the edges the finest;\n\
+                 a row of evenly spaced points shows up as a row of bright spots at right angles to it.\n\
+                 The fainter half is black (min % starts there)"
+            }
+            ColourBy::Autocorr => {
+                "The picture laid over itself, shifted by each offset (the centre is no shift):\n\
+                 bright where the shifted picture lines up with the original, dark where its points\n\
+                 fall into the gaps. Shows the spacings that keep turning up"
+            }
+            ColourBy::Radon => {
+                "The total brightness along every straight line through the picture: direction across\n\
+                 (a half turn, from the real axis), distance from the centre down. Each point becomes a\n\
+                 sine wave, and the waves of points that lie on one line all cross at one spot"
+            }
+            ColourBy::LogPolar => {
+                "The picture unrolled around the centre of the view: angle across (a full turn from the\n\
+                 positive real direction, anticlockwise), log distance down (furthest at the top).\n\
+                 Circles become horizontal lines, rays vertical lines, and zooming in moves everything up"
+            }
+        }
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -221,6 +279,10 @@ impl ColourBy {
             ColourBy::Log => "-log(residual)",
             ColourBy::Length => "length (sum |ci|)",
             ColourBy::Height => "height (max |ci|)",
+            ColourBy::Spectrum => "Fourier spectrum",
+            ColourBy::Autocorr => "autocorrelation",
+            ColourBy::Radon => "Radon (lines)",
+            ColourBy::LogPolar => "log-polar",
         }
     }
 
@@ -230,6 +292,10 @@ impl ColourBy {
             ColourBy::Log => "log",
             ColourBy::Length => "len",
             ColourBy::Height => "hgt",
+            ColourBy::Spectrum => "fft",
+            ColourBy::Autocorr => "acf",
+            ColourBy::Radon => "radon",
+            ColourBy::LogPolar => "logpolar",
         }
     }
 }
@@ -288,6 +354,16 @@ impl Default for Style {
 }
 
 impl Style {
+    /// The picture a transform is taken of: 1/residual^n, grey and unadjusted, with its
+    /// own n and smooth stars and the default percentiles (a transform's min % and max %
+    /// are for its own values). Any other style is its own picture.
+    pub fn input(&self) -> Style {
+        match self.by.transform() {
+            Some(_) => Style { by: ColourBy::Power, n: self.n, smooth: self.smooth, cmap: Colormap::Gray, ..Style::default() },
+            None => *self,
+        }
+    }
+
     /// Colour of a value x in [0, 1] (after scaling), darkened by w in [0, 1].
     pub fn colour(&self, x: f64, w: f64) -> [u8; 3] {
         self.finish(self.base(x), w)
@@ -350,7 +426,11 @@ pub struct Stats {
     line: Vec<[f32; 3]>,
     /// dy / dx
     aspect: f32,
+    /// the last transform taken, with what it was taken with (see `transformed`)
+    transformed: Mutex<Option<(TransformKey, Arc<Transformed>)>>,
 }
+
+type TransformKey = (Transform, u64, bool, u64, u64);
 
 fn ln_res(r: f64) -> f64 {
     r.max(1e-300).ln()
@@ -443,7 +523,7 @@ impl Stats {
 
     fn with(ln: Vec<f32>, sorted_ln: Vec<f32>, length: Vec<u32>, height: Vec<u32>, line: Vec<[f32; 3]>, aspect: f32) -> Stats {
         let range = |v: &[u32]| (v.iter().copied().min().unwrap_or(0), v.iter().copied().max().unwrap_or(0));
-        Stats { length_range: range(&length), height_range: range(&height), ln, sorted_ln, length, height, line, aspect }
+        Stats { length_range: range(&length), height_range: range(&height), ln, sorted_ln, length, height, line, aspect, transformed: Mutex::new(None) }
     }
 
     /// The mean over pixel i's cell of `lut` (a table over ln(residual): entry k at
@@ -624,6 +704,8 @@ pub struct Scale {
 
 impl Scale {
     fn of(pct: impl Fn(f64) -> f64, length: (u32, u32), height: (u32, u32), s: &Style) -> Scale {
+        // a transform's picture is coloured on its own percentiles
+        let s = &s.input();
         let high = (s.high / 100.0).clamp(0.0, 1.0);
         let low = (s.low / 100.0).clamp(0.0, high);
         let f = |(a, b): (u32, u32)| (a as f64, b as f64);
@@ -665,12 +747,7 @@ const LUT_MIN: usize = 1 << 12;
 const LUT_MAX: usize = 1 << 17;
 
 /// Colours every pixel into `out` (row-major, top row first) on `scale` (usually
-/// `st.scale(s)`), converting each with `f`.
-///
-/// For speed, the colour of every pixel comes from a lookup table: a pixel's colour
-/// depends only on its ln(residual) (Power, Log) or its length/height, so the colour
-/// pipeline runs once per table entry instead of once per pixel, and the pixels are
-/// filled in parallel. Recolouring a 1024 x 1024 image takes a few milliseconds.
+/// `st.scale(s)`), converting each with `f`. A transform is taken of the whole render.
 pub fn colourise_into<T: Copy + Send + Sync>(
     r: &Render,
     st: &Stats,
@@ -680,49 +757,17 @@ pub fn colourise_into<T: Copy + Send + Sync>(
     f: impl Fn([u8; 3]) -> T + Sync,
 ) {
     assert_eq!(out.len(), r.residual.len(), "output must have one entry per pixel");
-    let n = s.n.max(1e-6);
-    // ln(residual) of the pixels at the high and low brightness percentiles
-    let (ln_hi, ln_lo) = (scale.ln_hi, scale.ln_lo.max(scale.ln_hi));
-    // brightness 1/res^n, scaled so that the high percentile is 1:
-    //   (res / res_hi)^-n = exp(-n (ln res - ln res_hi))
-    // then stretched so that the low percentile is 0
-    let floor = (-n * (ln_lo - ln_hi)).exp().min(1.0 - 1e-9);
-    let power = |l: f64| (((-n * (l - ln_hi)).exp().min(1.0) - floor) / (1.0 - floor)).max(0.0);
-    // -log(res) from the low to the high percentile
-    let span = (ln_lo - ln_hi).max(1e-9);
-    let log = |l: f64| (ln_lo - l) / span;
-
-    // Both are constant outside [ln_hi, ln_lo], so the tables only need to cover that
-    // range: entry k is at ln(res) = ln_hi + k / per, and pixels outside clamp to the ends.
-    // Power's relative slope is n per unit of ln(res), so steep settings get finer tables.
-    let entries = ((n.max(1.0) * span * 2000.0) as usize).clamp(LUT_MIN, LUT_MAX);
-    let per = (entries - 1) as f64 / span;
-    let at = |k: usize| ln_hi + k as f64 / per;
-    let ln = &st.ln;
-    let index = |i: usize| ((ln[i] as f64 - ln_hi) * per).clamp(0.0, (entries - 1) as f64).round() as usize;
-
+    if let Some(t) = s.by.transform() {
+        colour_transformed(&st.transformed(r, s, scale, t), s, out, f);
+        return;
+    }
+    let lv = Lut::new(s, scale);
     match s.by {
-        ColourBy::Power | ColourBy::Log => {
-            let x = if s.by == ColourBy::Power { &power as &(dyn Fn(f64) -> f64 + Sync) } else { &log };
-            let mut lut = vec![f([0; 3]); entries];
-            par_fill(&mut lut, |k| f(s.colour(x(at(k)), 1.0)));
-            if s.smooth {
-                // the brightness averaged over the pixels near points, coloured by a table over it
-                const LEVELS: usize = 4096;
-                let mut xs = vec![0f32; entries];
-                par_fill(&mut xs, |k| x(at(k)) as f32);
-                let mut by_x = vec![f([0; 3]); LEVELS];
-                par_fill(&mut by_x, |k| f(s.colour(k as f64 / (LEVELS - 1) as f64, 1.0)));
-                par_fill(out, |i| match st.cell_mean(i, ln_hi, per, &xs) {
-                    Some(m) => by_x[(m * (LEVELS - 1) as f32).clamp(0.0, (LEVELS - 1) as f32).round() as usize],
-                    None => lut[index(i)],
-                });
-            } else {
-                par_fill(out, |i| lut[index(i)]);
-            }
-        }
-        ColourBy::Length | ColourBy::Height => {
-            // the tables cover this render's values; the scale's ends map to the colormap's
+        ColourBy::Power => by_residual(st, s.smooth, &lv, |l| lv.power(l), out, |x| f(s.colour(x, 1.0))),
+        ColourBy::Log => by_residual(st, s.smooth, &lv, |l| lv.log(l), out, |x| f(s.colour(x, 1.0))),
+        _ => {
+            // length or height: the tables cover this render's values; the scale's ends
+            // map to the colormap's
             let (v, (a, b), ends) = match s.by {
                 ColourBy::Length => (&st.length, st.length_range, scale.length),
                 _ => (&st.height, st.height_range, scale.height),
@@ -730,9 +775,9 @@ pub fn colourise_into<T: Copy + Send + Sync>(
             let norm = |v: u32| poly_norm(v, ends, s.log_poly);
             if s.shade {
                 let base: Vec<[u8; 3]> = (a..=b).map(|v| s.base(norm(v))).collect();
-                let mut w = vec![0f32; entries];
-                par_fill(&mut w, |k| power(at(k)) as f32);
-                let shade = |i: usize| if s.smooth { st.cell_mean(i, ln_hi, per, &w) } else { None }.unwrap_or(w[index(i)]);
+                let mut w = vec![0f32; lv.entries];
+                par_fill(&mut w, |k| lv.power(lv.at(k)) as f32);
+                let shade = |i: usize| if s.smooth { st.cell_mean(i, lv.ln_hi, lv.per, &w) } else { None }.unwrap_or(w[lv.index(st.ln[i])]);
                 par_fill(out, |i| f(s.finish(base[(v[i] - a) as usize], shade(i) as f64)));
             } else {
                 let lut: Vec<T> = (a..=b).map(|v| f(s.colour(norm(v), 1.0))).collect();
@@ -740,6 +785,135 @@ pub fn colourise_into<T: Copy + Send + Sync>(
             }
         }
     }
+}
+
+/// The brightness scales over ln(residual) that `scale` and a style's n give, and the
+/// lookup tables over it.
+///
+/// For speed, the colour of every pixel comes from a lookup table: a pixel's colour
+/// depends only on its ln(residual) (Power, Log) or its length/height, so the colour
+/// pipeline runs once per table entry instead of once per pixel, and the pixels are
+/// filled in parallel. Recolouring a 1024 x 1024 image takes a few milliseconds.
+struct Lut {
+    n: f64,
+    /// ln(residual) of the pixels at the high and low brightness percentiles
+    ln_hi: f64,
+    ln_lo: f64,
+    floor: f64,
+    span: f64,
+    /// table entry k is at ln(res) = ln_hi + k / per
+    entries: usize,
+    per: f64,
+}
+
+impl Lut {
+    fn new(s: &Style, scale: &Scale) -> Lut {
+        let n = s.n.max(1e-6);
+        let (ln_hi, ln_lo) = (scale.ln_hi, scale.ln_lo.max(scale.ln_hi));
+        // brightness 1/res^n, scaled so that the high percentile is 1:
+        //   (res / res_hi)^-n = exp(-n (ln res - ln res_hi))
+        // then stretched so that the low percentile is 0
+        let floor = (-n * (ln_lo - ln_hi)).exp().min(1.0 - 1e-9);
+        let span = (ln_lo - ln_hi).max(1e-9);
+        // Both are constant outside [ln_hi, ln_lo], so the tables only need to cover that
+        // range, and pixels outside clamp to the ends. Power's relative slope is n per
+        // unit of ln(res), so steep settings get finer tables.
+        let entries = ((n.max(1.0) * span * 2000.0) as usize).clamp(LUT_MIN, LUT_MAX);
+        Lut { n, ln_hi, ln_lo, floor, span, entries, per: (entries - 1) as f64 / span }
+    }
+
+    /// 1/res^n from the low to the high percentile
+    fn power(&self, l: f64) -> f64 {
+        (((-self.n * (l - self.ln_hi)).exp().min(1.0) - self.floor) / (1.0 - self.floor)).max(0.0)
+    }
+
+    /// -log(res) from the low to the high percentile
+    fn log(&self, l: f64) -> f64 {
+        (self.ln_lo - l) / self.span
+    }
+
+    fn at(&self, k: usize) -> f64 {
+        self.ln_hi + k as f64 / self.per
+    }
+
+    fn index(&self, ln: f32) -> usize {
+        ((ln as f64 - self.ln_hi) * self.per).clamp(0.0, (self.entries - 1) as f64).round() as usize
+    }
+}
+
+/// Every pixel's brightness x(ln residual), averaged over the pixel if `smooth`, through
+/// `paint` into `out`.
+fn by_residual<T: Copy + Send + Sync>(
+    st: &Stats,
+    smooth: bool,
+    lv: &Lut,
+    x: impl Fn(f64) -> f64 + Sync,
+    out: &mut [T],
+    paint: impl Fn(f64) -> T + Sync,
+) {
+    let mut lut = vec![paint(0.0); lv.entries];
+    par_fill(&mut lut, |k| paint(x(lv.at(k))));
+    if smooth {
+        // the brightness averaged over the pixels near points, coloured by a table over it
+        const LEVELS: usize = 4096;
+        let mut xs = vec![0f32; lv.entries];
+        par_fill(&mut xs, |k| x(lv.at(k)) as f32);
+        let mut by_x = vec![paint(0.0); LEVELS];
+        par_fill(&mut by_x, |k| paint(k as f64 / (LEVELS - 1) as f64));
+        par_fill(out, |i| match st.cell_mean(i, lv.ln_hi, lv.per, &xs) {
+            Some(m) => by_x[(m * (LEVELS - 1) as f32).clamp(0.0, (LEVELS - 1) as f32).round() as usize],
+            None => lut[lv.index(st.ln[i])],
+        });
+    } else {
+        par_fill(out, |i| lut[lv.index(st.ln[i])]);
+    }
+}
+
+impl Stats {
+    /// Transform `t` of the render's 1/residual^n picture (`s.input()` on `scale`), kept
+    /// so that changing only the colours doesn't take it again.
+    fn transformed(&self, r: &Render, s: &Style, scale: &Scale, t: Transform) -> Arc<Transformed> {
+        let key = (t, s.n.to_bits(), s.smooth, scale.ln_hi.to_bits(), scale.ln_lo.to_bits());
+        let mut kept = self.transformed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, tr)) = &*kept {
+            if *k == key {
+                return tr.clone();
+            }
+        }
+        let src = s.input();
+        let lv = Lut::new(&src, scale);
+        let mut g = vec![0f32; r.residual.len()];
+        by_residual(self, src.smooth, &lv, |l| lv.power(l), &mut g, |x| x as f32);
+        let tr = Arc::new(transform::apply(t, &g, r.width, r.height));
+        *kept = Some((key, tr.clone()));
+        tr
+    }
+}
+
+/// For a transform: takes it of a finished picture (packed RGB, w x h, coloured with
+/// `s.input()`, so its grey level is the brightness) and colours it. Any other style
+/// leaves the picture as it is.
+pub fn transform_rgb(rgb: &[u8], w: usize, h: usize, s: &Style) -> Vec<u8> {
+    let Some(t) = s.by.transform() else { return rgb.to_vec() };
+    let g: Vec<f32> = rgb.chunks_exact(3).map(|c| c[0] as f32 / 255.0).collect();
+    let mut out = vec![[0u8; 3]; w * h];
+    colour_transformed(&transform::apply(t, &g, w, h), s, &mut out, |c| c);
+    out.into_flattened()
+}
+
+/// Colours a transform's values: the min % and max % percentiles of them become black
+/// and full brightness.
+fn colour_transformed<T: Copy + Send + Sync>(tr: &Transformed, s: &Style, out: &mut [T], f: impl Fn([u8; 3]) -> T + Sync) {
+    let high = (s.high / 100.0).clamp(0.0, 1.0);
+    let low = (s.low / 100.0).clamp(0.0, high);
+    let (lo, hi) = (tr.pct(low), tr.pct(high));
+    let span = (hi - lo).max(1e-12);
+    const L: usize = 4096;
+    let last = (L - 1) as f32;
+    let mut lut = vec![f([0; 3]); L];
+    par_fill(&mut lut, |k| f(s.colour(k as f64 / last as f64, 1.0)));
+    // (NaN goes to 0)
+    par_fill(out, |i| lut[(((tr.v[i] - lo) / span).clamp(0.0, 1.0) * last).round() as usize]);
 }
 
 /// Where a length or height `v` is between the scale's ends `lo` and `hi` (0..1), on a
@@ -808,7 +982,7 @@ mod tests {
     fn lookup_matches_direct() {
         let r = fake(256);
         let st = Stats::new(&r);
-        for by in ColourBy::ALL {
+        for by in ColourBy::ALL.into_iter().filter(|b| b.transform().is_none()) {
             for (n, low, high, gamma, cycles, log_poly) in
                 [(1.0, 0.0, 99.5, 1.0, 1.0, false), (20.0, 30.0, 99.9, 2.0, 7.0, true), (0.3, 60.0, 90.0, 0.5, 1.0, false)]
             {
@@ -835,7 +1009,7 @@ mod tests {
                             ColourBy::Power => power(l),
                             ColourBy::Log => (ln_lo - l) / span,
                             ColourBy::Length => norm(st.length[i], st.length_range),
-                            ColourBy::Height => norm(st.height[i], st.height_range),
+                            _ => norm(st.height[i], st.height_range),
                         };
                         let w = if s.shade && matches!(by, ColourBy::Length | ColourBy::Height) { power(l) } else { 1.0 };
                         let c = s.colour(x, w);
@@ -861,7 +1035,7 @@ mod tests {
     fn shared_scale() {
         let (a, b) = (fake(300), fake(170));
         let (sa, sb) = (Stats::binned(&a), Stats::new(&b));
-        for by in ColourBy::ALL {
+        for by in ColourBy::ALL.into_iter().filter(|b| b.transform().is_none()) {
             for log_poly in [false, true] {
                 let s = Style { by, log_poly, shade: false, ..Style::default() };
                 assert_eq!(sa.levels().scale(&s), sa.scale(&s));
@@ -886,6 +1060,35 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A transform colours the whole render, is kept for recolouring, and is taken again
+    /// when its picture changes; a frame's picture transformed afterwards matches.
+    #[test]
+    fn transforms_colour_the_render() {
+        let r = fake(64);
+        let st = Stats::new(&r);
+        for by in ColourBy::ALL.into_iter().filter(|b| b.transform().is_some()) {
+            let s = Style { by, cmap: Colormap::Hsv, ..Style::default() };
+            let a = colourise(&r, &st, &s);
+            assert_eq!(a.len(), 64 * 64 * 3);
+            assert!(a.iter().any(|&v| v > 0), "{by:?} is all black");
+            let kept = st.transformed.lock().unwrap().as_ref().unwrap().1.clone();
+            // only the colours: the same transform
+            colourise(&r, &st, &Style { gamma: 2.0, high: 90.0, ..s });
+            assert!(Arc::ptr_eq(&kept, &st.transformed.lock().unwrap().as_ref().unwrap().1));
+            // a sharper picture: taken again
+            colourise(&r, &st, &Style { n: 3.0, ..s });
+            assert!(!Arc::ptr_eq(&kept, &st.transformed.lock().unwrap().as_ref().unwrap().1));
+            // the picture's scale ignores the transform's own percentiles
+            assert_eq!(st.scale(&Style { low: 40.0, high: 95.0, ..s }), st.scale(&s.input()));
+            let grey = Style { cmap: Colormap::Gray, ..s };
+            let a = colourise(&r, &st, &grey);
+            let b = transform_rgb(&colourise(&r, &st, &s.input()), 64, 64, &grey);
+            // (apart from the picture's 8-bit levels: this one is pure noise)
+            let mean = a.iter().zip(&b).map(|(&x, &y)| (x as f64 - y as f64).abs()).sum::<f64>() / a.len() as f64;
+            assert!(mean < 6.0, "{by:?}: off by {mean} on average");
         }
     }
 

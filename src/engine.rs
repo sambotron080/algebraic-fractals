@@ -1,4 +1,4 @@
-//! The search engine: for every pixel X of a region of the complex plane, find
+//! The search engine: for every pixel of a region of the complex plane, find
 //!
 //! ```text
 //!     residual(X) = min |c0 + c1 X + c2 X^2 + ... + cn X^n|
@@ -196,12 +196,16 @@ pub struct Coefs {
     pub zero: bool,
     /// allow c0 = 0, i.e. polynomials x*q(x), so that X = 0 counts as a root
     pub zero_root: bool,
+    /// skip polynomials with a repeated root, such as the square of a quadratic: near
+    /// its root such a polynomial is tiny over a wide area (it outshines every star
+    /// there, a smooth glow: an "orb"), but it adds no new algebraic number
+    pub no_orbs: bool,
 }
 
 impl Coefs {
     /// Every integer in [-max, max], with c0 != 0.
     pub fn ints(max: i32) -> Coefs {
-        Coefs { set: CoefSet::Ints, max, zero: true, zero_root: false }
+        Coefs { set: CoefSet::Ints, max, zero: true, zero_root: false, no_orbs: false }
     }
 
     /// The allowed values, ascending.
@@ -218,11 +222,12 @@ impl Coefs {
     /// e.g. "squares |c| <= 100, and 0"
     pub fn describe(&self) -> String {
         format!(
-            "{} |c| <= {}{}{}",
+            "{} |c| <= {}{}{}{}",
             self.set.label(),
             self.max,
             if self.zero { ", and 0" } else { ", no 0" },
-            if self.zero_root { "; 0 is a root" } else { "" }
+            if self.zero_root { "; 0 is a root" } else { "" },
+            if self.no_orbs { "; no repeated roots" } else { "" }
         )
     }
 }
@@ -270,6 +275,8 @@ pub struct Plan {
     /// 0 counts as a root (Coefs::zero_root): a render also tries the polynomial x,
     /// residual |X|, which wins wherever it's at least as close (see `add_root_zero`)
     root_zero: bool,
+    /// skip polynomials with a repeated root (Coefs::no_orbs; see `squarefree`)
+    no_orbs: bool,
 }
 
 fn primes_upto(n: i32) -> Vec<i32> {
@@ -374,7 +381,7 @@ impl Plan {
         };
 
         let root_zero = coefs.zero_root && !legacy;
-        Ok(Plan { nterms, split, chunk, table_powers: (0..split).collect(), lists, first_nonneg, max_abs, legacy, lattice, root_zero })
+        Ok(Plan { nterms, split, chunk, table_powers: (0..split).collect(), lists, first_nonneg, max_abs, legacy, lattice, root_zero, no_orbs: coefs.no_orbs })
     }
 
     /// Number of entries in the direct search's table (in one chunk of it, if it's
@@ -533,6 +540,10 @@ struct Walk<'s, 'c> {
     reach: f64, // win_d + tol: anything further than this from a query cannot win
     reach2: f64,
     collect: Collect<'c>,
+    /// table entries looked at and queries made, for Solver::work
+    work: u64,
+    /// skip winners with a repeated root (Coefs::no_orbs)
+    no_orbs: bool,
 }
 
 /// Collect mode (see Solver::collect): every polynomial within the starting reach
@@ -582,6 +593,22 @@ impl<'s, 'c> Walk<'s, 'c> {
                 || l1 < self.win_l1
                 || (l1 == self.win_l1 && dist < self.win_d)
             {
+                if self.no_orbs {
+                    // (only for a new winner, which is rare: the search goes on past it)
+                    let mut p = [0i32; 32];
+                    let mut code = e.code as usize;
+                    for (i, l) in self.tl.iter().enumerate() {
+                        p[i] = l[code % l.len() + if i + 1 == self.tl.len() { self.t_off } else { 0 }];
+                        code /= l.len();
+                    }
+                    let k = self.tl.len();
+                    for (j, l) in self.hl.iter().enumerate() {
+                        p[k + j] = l[if j == 0 { i0 } else { self.d[j] }];
+                    }
+                    if !squarefree(&p[..k + self.hl.len()]) {
+                        return;
+                    }
+                }
                 self.win_d = dist;
                 self.reach = dist + self.tol;
                 self.reach2 = self.reach * self.reach;
@@ -620,12 +647,16 @@ impl<'s, 'c> Walk<'s, 'c> {
             let r2 = r * r;
             let near = |e: &Entry| (e.re - cr) * (e.re - cr) + (e.im - ci) * (e.im - ci) <= r2;
             match cand {
-                Some(c) => buf.extend(c.iter().filter(|e| near(*e))),
+                Some(c) => {
+                    self.work += c.len() as u64;
+                    buf.extend(c.iter().filter(|e| near(*e)))
+                }
                 None => {
                     let (x0, x1, ys) = self.grid.rows(cr, ci, r);
                     for y in ys {
                         let row = y * self.grid.gx;
                         let cells = &self.table[self.start[row + x0] as usize..self.start[row + x1 + 1] as usize];
+                        self.work += cells.len() as u64;
                         buf.extend(cells.iter().filter(|e| near(*e)));
                     }
                 }
@@ -648,8 +679,10 @@ impl<'s, 'c> Walk<'s, 'c> {
                 let b = ht0[i0] + s;
                 let (tr, ti) = (-b.re, -b.im); // looking for A close to -B
                 let l1q = l1 + hl0[i0].unsigned_abs();
+                self.work += 1;
                 match cand {
                     Some(c) => {
+                        self.work += c.len() as u64;
                         for e in c {
                             self.test(e, tr, ti, l1q, i0);
                         }
@@ -662,7 +695,9 @@ impl<'s, 'c> Walk<'s, 'c> {
                         let (table, start, gx) = (self.table, self.start, self.grid.gx);
                         for y in ys {
                             let row = y * gx;
-                            for e in &table[start[row + x0] as usize..start[row + x1 + 1] as usize] {
+                            let cells = &table[start[row + x0] as usize..start[row + x1 + 1] as usize];
+                            self.work += cells.len() as u64;
+                            for e in cells {
                                 self.test(e, tr, ti, l1q, i0);
                             }
                         }
@@ -731,6 +766,8 @@ struct LatWalk<'s> {
     work: usize,
     budget: usize,
     collect: Collect<'s>,
+    /// skip winners with a repeated root (Coefs::no_orbs)
+    no_orbs: bool,
 }
 
 impl<'s> LatWalk<'s> {
@@ -855,6 +892,23 @@ impl<'s> LatWalk<'s> {
                     let dist = d2.sqrt();
                     // same rule as Walk::test
                     if dist + self.tol < self.win_d || l1 < self.win_l1 || (l1 == self.win_l1 && dist < self.win_d) {
+                        if self.no_orbs {
+                            let mut p = [0i32; 32];
+                            let mut code = e.code as usize;
+                            for &pw in self.tpow {
+                                let len = self.lists[pw].len();
+                                p[pw] = self.lists[pw][code % len];
+                                code /= len;
+                            }
+                            for (l, &pw) in self.qpow.iter().enumerate() {
+                                p[pw] = self.lists[pw][self.d[l]];
+                            }
+                            p[self.lat] = c;
+                            p[self.lat + 1] = q;
+                            if !squarefree(&p[..self.lists.len()]) {
+                                continue;
+                            }
+                        }
                         self.win_d = dist;
                         self.reach = dist + self.tol;
                         self.reach2 = self.reach * self.reach;
@@ -891,6 +945,12 @@ struct Solver<'a> {
     skip: usize,
     /// the last collect found more polynomials than its cap
     over: bool,
+    /// the last solve used the direct search although the lattice search applies
+    /// (it gave up, or was skipped after giving up nearby)
+    direct: bool,
+    /// work done so far (table entries built and looked at, queries made): a
+    /// deterministic measure of search cost
+    work: u64,
 }
 
 impl<'a> Solver<'a> {
@@ -914,6 +974,8 @@ impl<'a> Solver<'a> {
             cands: vec![Vec::new(); m + 1],
             skip: 0,
             over: false,
+            direct: false,
+            work: 0,
         }
     }
 
@@ -1033,6 +1095,7 @@ impl<'a> Solver<'a> {
         let plan = self.plan;
         let lists = &plan.lists;
 
+        self.direct = false;
         // X = 0: p(0) = c0, so take the smallest allowed coefficient for every power
         // (with c0 = 0 allowed that is the zero polynomial, so use p = c x instead).
         if x.re == 0.0 && x.im == 0.0 {
@@ -1075,6 +1138,7 @@ impl<'a> Solver<'a> {
                 }
             }
         }
+        self.direct = plan.lattice.is_some();
         self.solve_direct(tol, &mags, win_d, win_l1, out, Collect::off())
     }
 
@@ -1136,8 +1200,11 @@ impl<'a> Solver<'a> {
                 reach,
                 reach2: reach * reach,
                 collect,
+                work: 0,
+                no_orbs: plan.no_orbs,
             };
             walk.walk(m, C64::ZERO, 0, 0, None, &mut self.cands);
+            self.work += (n as u64) + walk.work;
             if walk.found {
                 (found, win_code, win_off) = (true, walk.win_code, off);
             }
@@ -1226,8 +1293,10 @@ impl<'a> Solver<'a> {
             // give up once this costs as much as the direct search would
             budget: plan.direct_steps() as usize,
             collect,
+            no_orbs: plan.no_orbs,
         };
         walk.walk(q, C64::ZERO, 0, 0);
+        self.work += (n + walk.work) as u64;
         self.over = walk.collect.over;
         if walk.work > walk.budget && !self.over {
             return None;
@@ -1250,6 +1319,67 @@ impl<'a> Solver<'a> {
         normalise_sign(out);
         Some(win_d)
     }
+}
+
+/// Whether the polynomial c[0] + c[1] x + ... has no repeated root (is squarefree).
+///
+/// p has a repeated root exactly when p and p' share a factor. Over the integers mod a
+/// prime m that doesn't divide p's leading coefficient, a shared factor stays shared, so
+/// if p and p' have none mod m, p has no repeated root. Conversely a squarefree p can
+/// only look otherwise mod the few primes dividing its discriminant, so it's called
+/// non-squarefree only if it looks so mod three primes near 2³¹ (far bigger than any
+/// coefficient, so the degree never drops).
+pub fn squarefree(c: &[i32]) -> bool {
+    let Some(n) = c.iter().rposition(|&v| v != 0) else { return true };
+    if n <= 1 {
+        return true;
+    }
+    for m in [2_147_483_647u64, 2_147_483_629, 2_147_483_587] {
+        let md = |v: i64| v.rem_euclid(m as i64) as u64;
+        let a: Vec<u64> = c[..=n].iter().map(|&v| md(v as i64)).collect();
+        let b: Vec<u64> = (1..=n).map(|k| md(c[k] as i64 * k as i64)).collect();
+        if gcd_degree_mod(a, b, m) == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The degree of gcd(a, b) for polynomials mod the prime m (coefficients lowest first).
+fn gcd_degree_mod(mut a: Vec<u64>, mut b: Vec<u64>, m: u64) -> usize {
+    let trim = |v: &mut Vec<u64>| {
+        while v.last() == Some(&0) {
+            v.pop();
+        }
+    };
+    let inv = |x: u64| {
+        // x^(m-2) mod m
+        let (mut r, mut base, mut e) = (1u64, x % m, m - 2);
+        while e > 0 {
+            if e & 1 == 1 {
+                r = r * base % m;
+            }
+            base = base * base % m;
+            e >>= 1;
+        }
+        r
+    };
+    trim(&mut a);
+    trim(&mut b);
+    while !b.is_empty() {
+        // a = a mod b
+        let lb = inv(b[b.len() - 1]);
+        while a.len() >= b.len() {
+            let f = a[a.len() - 1] * lb % m;
+            let shift = a.len() - b.len();
+            for (i, &bi) in b.iter().enumerate() {
+                a[shift + i] = (a[shift + i] + m - f * bi % m) % m;
+            }
+            trim(&mut a);
+        }
+        std::mem::swap(&mut a, &mut b);
+    }
+    a.len().saturating_sub(1)
 }
 
 /// Sign convention: the highest-power nonzero coefficient is positive.
@@ -1357,23 +1487,38 @@ pub fn render_axes(
 // radius therefore finds every polynomial that can win anywhere in the tile, and
 // each pixel only has to evaluate those: the same answers as searching each pixel.
 
-/// Views whose tiles would be narrower than this are searched pixel by pixel.
-const MIN_TILE: usize = 8;
-/// Larger tiles hardly save more, and fewer of them spread less well over threads.
-const MAX_TILE: usize = 64;
+/// The tile sides tried, smallest first. Larger tiles than the last hardly save more,
+/// and fewer of them spread less well over threads.
+const SIDES: [usize; 10] = [3, 4, 6, 8, 12, 16, 24, 32, 48, 64];
 /// Tiles split down to this many pixels or fewer search each pixel instead.
-const SPLIT_MIN: usize = 16;
-/// Tiles are sized for about this many polynomials each.
-const TILE_POLYS: f64 = 256.0;
-/// A tile with more than this many is split in four.
-const TILE_CAP: usize = 4096;
+const SPLIT_MIN: usize = 4;
+/// Pixels searched one after another to measure the work of searching each pixel.
+const ROW_SAMPLE: usize = 8;
+/// Checking one shortlisted polynomial at one pixel, in units of Solver::work per term
+/// (measured; it includes the share of the shortlist the early exit skips).
+const EVAL_PER_TERM: f64 = 0.015;
+/// Everything else tiles cost per pixel, in units of Solver::work.
+const TILE_PIXEL: f64 = 10.0;
+/// Tiles are used only if predicted to be this much faster than searching each pixel.
+const TILE_MARGIN: f64 = 1.25;
+/// Shortlists longer than this are never worth it, and the choice stops looking there.
+const CHOOSE_CAP: usize = 1 << 17;
 
 /// How render_with covers the pixels: row by row, searching each pixel, or in
 /// square tiles of the given side with one search each.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Method {
     Rows,
-    Tiles(usize),
+    /// square tiles of `side` pixels; a tile whose shortlist would hold more than
+    /// `cap` polynomials is split in four
+    Tiles { side: usize, cap: usize },
+}
+
+impl Method {
+    #[cfg(test)]
+    fn tiles(side: usize) -> Method {
+        Method::Tiles { side, cap: 1 << 16 }
+    }
 }
 
 /// A rectangle of pixels: columns c0..c1, rows r0..r1.
@@ -1394,59 +1539,101 @@ impl Rect {
     }
 }
 
-/// Tiles when the view is deep enough for tiles of at least MIN_TILE pixels to
-/// hold about TILE_POLYS polynomials.
 fn choose_method(plan: &Plan, re: &[f64], im: &[f64]) -> Method {
+    choose(plan, re, im).0
+}
+
+/// How to render the grid (re, im), and the predicted work per pixel relative to
+/// searching every pixel (1 for Rows).
+fn choose(plan: &Plan, re: &[f64], im: &[f64]) -> (Method, f64) {
+    let c = costs(plan, re, im);
+    (c.method, c.chosen / c.rows)
+}
+
+/// What `choose` found: the work per pixel (Solver::work) of searching each pixel and
+/// of the chosen method, and the shortlist length of the chosen tiles.
+struct Costs {
+    method: Method,
+    rows: f64,
+    chosen: f64,
+    #[allow(dead_code)] // printed by bench_auto
+    shortlist: usize,
+}
+
+/// Measures, in the middle of the view, the work of searching a few pixels one after
+/// another (as Rows does), and for each tile side in SIDES the work of a tile's two
+/// searches and the length of its shortlist. A tile's searches are shared by its
+/// pixels, and each pixel then checks the shortlist. The cheapest is taken if it
+/// clearly beats searching every pixel. Work is counted, not timed, so the choice
+/// depends only on the plan and the grid and every render of a view comes out the same.
+fn costs(plan: &Plan, re: &[f64], im: &[f64]) -> Costs {
     let (w, h, t) = (re.len(), im.len(), plan.nterms);
-    if plan.legacy || w < 2 * MIN_TILE || h < 2 * MIN_TILE {
-        return Method::Rows;
+    let rows_only = |rows| Costs { method: Method::Rows, rows, chosen: rows, shortlist: 0 };
+    if plan.legacy || w < 2 * SIDES[0] || h < 2 * SIDES[0] {
+        return rows_only(1.0);
     }
     let px = ((re[w - 1] - re[0]).abs() / (w - 1) as f64).max((im[0] - im[h - 1]).abs() / (h - 1) as f64);
-
-    // the typical best value, from a few points across the view
+    // the middle of the view (X0 = 0 has no shortlist: p(0) = c0)
+    let mut x0 = C64::new(re[w / 2], im[h / 2]);
+    if x0.re == 0.0 && x0.im == 0.0 {
+        x0 = C64::new(re[w / 3], im[h / 3]);
+    }
     let mut solver = Solver::new(plan);
-    let (mut warm, mut out) = (plan.any_poly(), vec![0; t]);
-    let (mut sum, mut n) = (0.0, 0);
-    for i in 0..3 {
-        for j in 0..3 {
-            let x = C64::new(re[(2 * j + 1) * w / 6], im[(2 * i + 1) * h / 6]);
-            sum += solver.solve(x, Some(&warm), &mut out);
-            warm.copy_from_slice(&out);
-            n += 1;
+    let warm = plan.any_poly();
+    let (mut out, mut prev) = (vec![0; t], vec![0; t]);
+
+    // pixel by pixel: each pixel starts from its left neighbour's polynomial
+    solver.solve(x0, Some(&warm), &mut prev);
+    let start = solver.work;
+    for k in 1..=ROW_SAMPLE {
+        solver.solve(C64::new(x0.re + k as f64 * px, x0.im), Some(&prev), &mut out);
+        prev.copy_from_slice(&out);
+    }
+    let rows = ((solver.work - start) as f64 / ROW_SAMPLE as f64).max(1.0);
+
+    // (cost, side, shortlist length) of the cheapest tiles so far
+    let mut best: Option<(f64, usize, usize)> = None;
+    let mut hits = Vec::new();
+    for side in SIDES {
+        if 2 * side > w.max(h) || best.is_some_and(|(_, s, _)| side >= 4 * s) {
+            break; // too big for the grid, or well past the cheapest
+        }
+        // a tile's searches, as Tiler::tile does them
+        solver.skip = 0;
+        let start = solver.work;
+        let r0 = solver.solve(x0, Some(&warm), &mut out);
+        if solver.direct {
+            break; // the lattice search gives up here, so tiles would search each pixel
+        }
+        let hd = (side - 1) as f64 * px * std::f64::consts::FRAC_1_SQRT_2;
+        let a = x0.norm2().sqrt() + hd;
+        let reach = (r0 + 2.0 * plan.slope(a) * hd) * (1.0 + 1e-9) + 2.0 * plan.tol_upto(a);
+        hits.clear();
+        let fits = solver.collect(x0, reach, CHOOSE_CAP, &mut hits);
+        let searches = (solver.work - start) as f64;
+        if !fits || searches / ((side * side) as f64) > rows {
+            break; // too many polynomials, or the searches alone cost more than searching each pixel
+        }
+        let n = hits.len() / t;
+        let cost = searches / (side * side) as f64 + EVAL_PER_TERM * (t * n) as f64 + TILE_PIXEL;
+        if best.map_or(true, |(c, _, _)| cost < c) {
+            best = Some((cost, side, n));
         }
     }
-    let typical = sum / n as f64;
-    if !(typical > 0.0) {
-        return Method::Rows;
-    }
-    // The values p(X) near 0 are scattered like random points. With density rho the
-    // nearest is about 1 / (2 sqrt(rho)) away and about rho pi R^2 lie within R.
-    let rho = 1.0 / (4.0 * typical * typical);
-    let reach = (TILE_POLYS / (std::f64::consts::PI * rho)).sqrt();
-    let a = [re[0], re[w - 1]]
-        .iter()
-        .flat_map(|&x| [im[0], im[h - 1]].map(|y| x.hypot(y)))
-        .fold(0.0, f64::max);
-    let half_diag = (reach - typical) / (2.0 * plan.slope(a));
-    let side = (half_diag * std::f64::consts::SQRT_2 / px) as usize;
-    if side < MIN_TILE {
-        Method::Rows
-    } else {
-        Method::Tiles(side.min(MAX_TILE))
+    match best {
+        // tiles elsewhere in the view may need longer shortlists: allow some slack
+        // before quartering them
+        Some((cost, side, n)) if cost * TILE_MARGIN < rows => {
+            Costs { method: Method::Tiles { side, cap: (4 * n).clamp(1024, CHOOSE_CAP) }, rows, chosen: cost, shortlist: n }
+        }
+        _ => rows_only(rows),
     }
 }
 
 /// Rough search work per pixel to render the grid (re, im), in the units of
 /// Plan::steps: less than steps() where tiles share the search. Runs a few searches.
 pub fn work_per_pixel(plan: &Plan, re: &[f64], im: &[f64]) -> f64 {
-    // a tile costs about two searches (one of them a collect), and each pixel
-    // evaluating the shortlist about this much (measured, order 3)
-    const TILE_SEARCHES: f64 = 2.0;
-    const SHORTLIST_WORK: f64 = 10.0;
-    match choose_method(plan, re, im) {
-        Method::Rows => plan.steps(),
-        Method::Tiles(s) => (plan.steps() * TILE_SEARCHES / (s * s) as f64 + SHORTLIST_WORK).min(plan.steps()),
-    }
+    plan.steps() * choose(plan, re, im).1.min(1.0)
 }
 
 /// One thread's renderer.
@@ -1457,11 +1644,14 @@ struct Tiler<'a> {
     warm: Vec<i32>,
     out: Vec<i32>,
     hits: Vec<i32>,
+    /// |p(X0)| of each shortlisted polynomial, and the shortlist in order of it
+    d0: Vec<f64>,
+    order: Vec<usize>,
 }
 
 impl<'a> Tiler<'a> {
     fn new(plan: &'a Plan) -> Tiler<'a> {
-        Tiler { solver: Solver::new(plan), warm: plan.any_poly(), out: vec![0; plan.nterms], hits: Vec::new() }
+        Tiler { solver: Solver::new(plan), warm: plan.any_poly(), out: vec![0; plan.nterms], hits: Vec::new(), d0: Vec::new(), order: Vec::new() }
     }
 
     /// Searches each pixel of `rect`, writing to `res` and `co`, which hold the
@@ -1481,7 +1671,7 @@ impl<'a> Tiler<'a> {
     }
 
     /// Like `pixels`, with one search for the whole of `rect` (see the notes above).
-    fn tile(&mut self, re: &[f64], im: &[f64], rect: Rect, outer: Rect, res: &mut [f64], co: &mut [i32]) {
+    fn tile(&mut self, cap: usize, re: &[f64], im: &[f64], rect: Rect, outer: Rect, res: &mut [f64], co: &mut [i32]) {
         let plan = self.solver.plan;
         let t = plan.nterms;
         if rect.pixels() <= SPLIT_MIN {
@@ -1491,24 +1681,56 @@ impl<'a> Tiler<'a> {
         let corners = [(rect.c0, rect.r0), (rect.c1 - 1, rect.r0), (rect.c0, rect.r1 - 1), (rect.c1 - 1, rect.r1 - 1)];
         let h = corners.iter().map(|&(c, r)| (re[c] - x0.re).hypot(im[r] - x0.im)).fold(0.0, f64::max);
         let r0 = self.solver.solve(x0, Some(&self.warm), &mut self.out);
+        if self.solver.direct {
+            // the lattice search doesn't work here (near the real axis), and a collect
+            // by the direct search costs far more than searching each pixel
+            return self.pixels(re, im, rect, outer, res, co);
+        }
         let a = x0.norm2().sqrt() + h;
         let reach = (r0 + 2.0 * plan.slope(a) * h) * (1.0 + 1e-9) + 2.0 * plan.tol_upto(a);
         self.hits.clear();
-        if !self.solver.collect(x0, reach, TILE_CAP, &mut self.hits) || self.hits.is_empty() {
+        if !self.solver.collect(x0, reach, cap, &mut self.hits) || self.hits.is_empty() {
             // too many polynomials (or X0 = 0): quarter the tile
             let (cm, rm) = ((rect.c0 + rect.c1) / 2, (rect.r0 + rect.r1) / 2);
             for (c0, c1, r0, r1) in [(rect.c0, cm, rect.r0, rm), (cm, rect.c1, rect.r0, rm), (rect.c0, cm, rm, rect.r1), (cm, rect.c1, rm, rect.r1)] {
                 if c0 < c1 && r0 < r1 {
-                    self.tile(re, im, Rect { c0, c1, r0, r1 }, outer, res, co);
+                    self.tile(cap, re, im, Rect { c0, c1, r0, r1 }, outer, res, co);
                 }
             }
             return;
         }
 
-        // each pixel: the best of the shortlist, chosen as in Walk::test
-        let cf: Vec<f64> = self.hits.iter().map(|&c| c as f64).collect();
-        let l1s: Vec<u32> = self.hits.chunks(t).map(|p| p.iter().map(|c| c.unsigned_abs()).sum()).collect();
+        // Each pixel takes the best of the shortlist, chosen as in Walk::test. The
+        // shortlist is sorted by |p(X0)|. Since |p(X)| >= |p(X0)| - L |X - X0|, once
+        // |p(X0)| passes best + L |X - X0| (plus rounding and the tie tolerance), no
+        // later polynomial can win and the pixel is done.
         let mut pw = vec![C64::ZERO; t];
+        pw[0] = C64::ONE;
+        for i in 1..t {
+            pw[i] = pw[i - 1] * x0;
+        }
+        let n = self.hits.len() / t;
+        self.d0.clear();
+        self.d0.extend(self.hits.chunks(t).map(|p| p.iter().zip(&pw).fold(C64::ZERO, |acc, (&c, &b)| acc + b.scale(c as f64)).norm2().sqrt()));
+        self.order.clear();
+        self.order.extend(0..n);
+        let d0 = &self.d0;
+        self.order.sort_unstable_by(|&i, &j| d0[i].total_cmp(&d0[j]).then(i.cmp(&j)));
+        let (mut cf, mut sorted, mut far, mut l1s) = (Vec::with_capacity(n * t), Vec::with_capacity(n * t), Vec::with_capacity(n), Vec::with_capacity(n));
+        for &k in &self.order {
+            let p = &self.hits[k * t..(k + 1) * t];
+            cf.extend(p.iter().map(|&c| c as f64));
+            sorted.extend_from_slice(p);
+            far.push(d0[k]);
+            l1s.push(p.iter().map(|c| c.unsigned_abs()).sum::<u32>());
+        }
+        let lip = plan.slope(a);
+        let slack = 3.0 * plan.tol_upto(a);
+        // with no_orbs, whether each shortlisted polynomial has no repeated root, worked
+        // out when it would first win a pixel (0 = not yet, 1 = none, 2 = has one). The
+        // shortlist still holds the best without one: the centre's best has none, and
+        // the reach is from its residual.
+        let mut ok = vec![0u8; if plan.no_orbs { n } else { 0 }];
         for r in rect.r0..rect.r1 {
             for c in rect.c0..rect.c1 {
                 let x = C64::new(re[c], im[r]);
@@ -1522,17 +1744,30 @@ impl<'a> Tiler<'a> {
                     pw[i] = pw[i - 1] * x;
                 }
                 let tol = plan.tol_upto(x.norm2().sqrt());
+                // |X - X0| times L, plus the rounding of both values and the tie tolerance
+                let near = lip * (x.re - x0.re).hypot(x.im - x0.im) + slack;
                 let (mut win_d, mut win_l1, mut win) = (f64::INFINITY, u32::MAX, 0);
                 for (k, p) in cf.chunks(t).enumerate() {
+                    if far[k] > win_d + near {
+                        break;
+                    }
                     let v = p.iter().zip(&pw).fold(C64::ZERO, |acc, (&c, &b)| acc + b.scale(c));
                     let (d, l1) = (v.norm2().sqrt(), l1s[k]);
                     if d + tol < win_d || (d <= win_d + tol && (l1 < win_l1 || (l1 == win_l1 && d < win_d))) {
+                        if plan.no_orbs {
+                            if ok[k] == 0 {
+                                ok[k] = if squarefree(&sorted[k * t..(k + 1) * t]) { 1 } else { 2 };
+                            }
+                            if ok[k] == 2 {
+                                continue;
+                            }
+                        }
                         (win_d, win_l1, win) = (d, l1, k);
                     }
                 }
                 let i = (r - outer.r0) * outer.width() + c - outer.c0;
                 res[i] = win_d;
-                co[i * t..(i + 1) * t].copy_from_slice(&self.hits[win * t..(win + 1) * t]);
+                co[i * t..(i + 1) * t].copy_from_slice(&sorted[win * t..(win + 1) * t]);
                 normalise_sign(&mut co[i * t..(i + 1) * t]);
             }
         }
@@ -1562,7 +1797,7 @@ fn render_with(
     // the pieces of work: whole rows, or tiles
     let rects: Vec<Rect> = match method {
         Method::Rows => (0..todo).map(|r| Rect { c0: 0, c1: w, r0: r, r1: r + 1 }).collect(),
-        Method::Tiles(s) => (0..h)
+        Method::Tiles { side: s, .. } => (0..h)
             .step_by(s)
             .flat_map(|r0| (0..w).step_by(s).map(move |c0| Rect { c0, c1: (c0 + s).min(w), r0, r1: (r0 + s).min(h) }))
             .collect(),
@@ -1582,11 +1817,14 @@ fn render_with(
                         break;
                     }
                     let rect = rects[k];
+                    // every piece starts afresh, so the result doesn't depend on which
+                    // thread rendered what before it
+                    tiler.solver.skip = 0;
                     let mut res = vec![0.0; rect.pixels()];
                     let mut co = vec![0i32; rect.pixels() * t];
                     match method {
                         Method::Rows => tiler.pixels(re_axis, im_axis, rect, rect, &mut res, &mut co),
-                        Method::Tiles(_) => tiler.tile(re_axis, im_axis, rect, rect, &mut res, &mut co),
+                        Method::Tiles { cap, .. } => tiler.tile(cap, re_axis, im_axis, rect, rect, &mut res, &mut co),
                     }
                     if tx.send((rect, res, co)).is_err() {
                         break;
@@ -1647,7 +1885,7 @@ mod tests {
     use super::*;
 
     fn co(set: CoefSet, max: i32, zero: bool, zero_root: bool) -> Coefs {
-        Coefs { set, max, zero, zero_root }
+        Coefs { set, max, zero, zero_root, no_orbs: false }
     }
 
     #[test]
@@ -1678,7 +1916,7 @@ mod tests {
     #[test]
     fn zero_root_gives_the_simplest_polynomial() {
         let plan = Plan::new(3, &co(CoefSet::Ints, 6, true, true), false).unwrap();
-        for method in [Method::Rows, Method::Tiles(8)] {
+        for method in [Method::Rows, Method::tiles(8)] {
             let (re, im) = Region::square(0.1, 0.4, 0.6, 24).axes();
             let r = render_with(&plan, re.clone(), im.clone(), 2, &AtomicBool::new(false), &AtomicUsize::new(0), method).unwrap();
             let mut x_wins = 0;
@@ -1807,6 +2045,66 @@ mod tests {
         ps
     }
 
+    #[test]
+    fn repeated_roots() {
+        // (12x² − 7x + 5)², (x² + 1)², (x − 1)²(x + 2), (2x + 1)²(x² + x + 1)
+        for p in [[25, -70, 169, -168, 144], [1, 0, 2, 0, 1], [2, -3, 0, 1, 0], [1, 5, 9, 8, 4]] {
+            assert!(!squarefree(&p), "{p:?}");
+        }
+        for p in [[5, -7, 12, 0, 0], [1, 0, 1, 0, 0], [3, 1, 4, 1, 5], [-46, 98, -152, 73, 13], [7, 0, 0, 0, 0], [0, 1, 0, 0, 0]] {
+            assert!(squarefree(&p), "{p:?}");
+        }
+    }
+
+    /// With orbs hidden, every search (pixel by pixel, the lattice search, tiles) finds
+    /// the best polynomial without a repeated root, as brute force does. Near i, where
+    /// (x² + 1)² makes an orb.
+    #[test]
+    fn hiding_orbs_matches_brute() {
+        let coefs = Coefs { no_orbs: true, ..Coefs::ints(3) };
+        let plan = Plan::new(4, &coefs, false).unwrap();
+        let brute_sf = |x: C64| -> f64 {
+            let t = plan.nterms;
+            let mut d = vec![0usize; t];
+            let mut best = f64::INFINITY;
+            loop {
+                let p: Vec<i32> = (0..t).map(|i| plan.lists[i][d[i]]).collect();
+                if p.iter().any(|&c| c != 0) && squarefree(&p) {
+                    best = best.min(p.iter().rev().fold(C64::ZERO, |acc, &c| acc * x + C64::new(c as f64, 0.0)).norm2().sqrt());
+                }
+                let mut j = 0;
+                while j < t {
+                    d[j] += 1;
+                    if d[j] < plan.lists[j].len() {
+                        break;
+                    }
+                    d[j] = 0;
+                    j += 1;
+                }
+                if j == t {
+                    return best;
+                }
+            }
+        };
+        let (w, h) = (8, 6);
+        let re: Vec<f64> = (0..w).map(|c| -0.03 + 0.06 * c as f64 / (w - 1) as f64).collect();
+        let im: Vec<f64> = (0..h).map(|r| 1.03 - 0.06 * r as f64 / (h - 1) as f64).collect();
+        // with orbs, (x² + 1)² wins around i
+        let orbs = render_axes(&Plan::new(4, &Coefs::ints(3), false).unwrap(), re.clone(), im.clone(), 2, &AtomicBool::new(false), &AtomicUsize::new(0)).unwrap();
+        assert!((0..w * h).any(|i| orbs.coeffs[i * 5..i * 5 + 5] == [1, 0, 2, 0, 1]));
+        for m in [Method::Rows, Method::tiles(3), Method::tiles(6)] {
+            let r = render_with(&plan, re.clone(), im.clone(), 2, &AtomicBool::new(false), &AtomicUsize::new(0), m).unwrap();
+            for row in 0..h {
+                for col in 0..w {
+                    let i = row * w + col;
+                    let want = brute_sf(C64::new(re[col], im[row]));
+                    assert!((r.residual[i] - want).abs() <= 1e-12 * want.max(1e-300), "{m:?} at ({col}, {row}): {} vs {want}", r.residual[i]);
+                    assert!(squarefree(r.coeffs_at(row, col)), "{m:?}: {:?}", r.coeffs_at(row, col));
+                }
+            }
+        }
+    }
+
     /// Collect finds exactly the polynomials within the radius, by the lattice
     /// search and by the direct one.
     #[test]
@@ -1908,6 +2206,12 @@ mod tests {
             (2, Coefs::ints(500), (0.31, 0.55), 1e-6),
             (4, Coefs::ints(20), (-0.45, 0.62), 1e-4),
             (3, co(CoefSet::Primes, 300, true, true), (0.1, 0.95), 1e-7),
+            // as dense as auto makes them (about 4 stars per 100 px² at 1080p)
+            (4, co(CoefSet::Ints, 47, true, true), (-0.0523, 0.9869), 2.0 * 2e-3 / 1079.0 * 47.0),
+            (4, co(CoefSet::Ints, 120, true, true), (-0.0523, 0.9869), 2.0 * 2e-4 / 1079.0 * 47.0),
+            (3, co(CoefSet::Ints, 2327, true, true), (0.2604, 0.9664), 2.0 * 1e-5 / 1079.0 * 47.0),
+            // hugging the real axis, with some tiles off it
+            (3, Coefs::ints(60), (0.37, 2e-5), 1e-4),
         ];
         let (w, h) = (48, 40);
         for (order, coefs, (cr, ci), width) in views {
@@ -1917,19 +2221,74 @@ mod tests {
             let re: Vec<f64> = (0..w).map(|c| cr + dx * (c as f64 - w as f64 / 2.0)).collect();
             let im: Vec<f64> = (0..h).map(|r| ci - dx * (r as f64 - h as f64 / 2.0)).collect();
             let go = |m| render_with(&plan, re.clone(), im.clone(), 4, &AtomicBool::new(false), &AtomicUsize::new(0), m).unwrap();
-            let (rows, tiles) = (go(Method::Rows), go(Method::Tiles(16)));
-            let mut differ = 0;
-            for r in 0..h {
-                for c in 0..w {
-                    let tol = plan.tol_upto(re[c].hypot(im[r]));
-                    let (a, b) = (rows.residual[r * w + c], tiles.residual[r * w + c]);
-                    assert!((a - b).abs() <= 4.0 * tol, "order {order} {coefs:?} at ({},{}): {a} vs {b}", re[c], im[r]);
-                    differ += (rows.coeffs_at(r, c) != tiles.coeffs_at(r, c)) as usize;
+            let rows = go(Method::Rows);
+            let methods = [Method::tiles(3), Method::tiles(6), Method::tiles(16), Method::Tiles { side: 24, cap: 64 }, choose_method(&plan, &re, &im)];
+            for m in methods {
+                let tiles = go(m);
+                let mut differ = 0;
+                for r in 0..h {
+                    for c in 0..w {
+                        let tol = plan.tol_upto(re[c].hypot(im[r]));
+                        let (a, b) = (rows.residual[r * w + c], tiles.residual[r * w + c]);
+                        assert!((a - b).abs() <= 4.0 * tol, "order {order} {coefs:?} {m:?} at ({},{}): {a} vs {b}", re[c], im[r]);
+                        differ += (rows.coeffs_at(r, c) != tiles.coeffs_at(r, c)) as usize;
+                    }
                 }
+                // only genuine ties may differ
+                assert!(differ * 100 <= w * h, "order {order} {coefs:?} {m:?}: {differ} pixels with other polynomials");
+                assert_eq!(tiles.coeffs.len(), w * h * t);
             }
-            // only genuine ties may differ
-            assert!(differ * 100 <= w * h, "order {order} {coefs:?}: {differ} pixels with other polynomials");
-            assert_eq!(tiles.coeffs.len(), w * h * t);
+        }
+    }
+
+    /// At the density auto chooses, deep views with large max coefficients use tiles,
+    /// and views near the real axis (where tiles would cost more) don't.
+    #[test]
+    fn auto_density_uses_tiles() {
+        use crate::common::choose_auto;
+        use crate::density::Predictor;
+        let mut pred = Predictor::new();
+        // (order, centre, half-height, tiles expected)
+        let views = [
+            (4, (-0.0523, 0.9869), 2e-4, true),
+            (4, (0.4122, 0.8096), 2e-5, true),
+            (3, (0.2604, 0.9664), 1e-5, true),
+            (3, (0.2604, 0.9664), 1e-6, true),
+            (3, (0.53, 3e-6), 1e-6, false),
+        ];
+        for (order, (cr, ci), hw, want) in views {
+            let hx = hw * 16.0 / 9.0;
+            let region = Region { re: (cr - hx, cr + hx), im: (ci - hw, ci + hw), width: 1920 };
+            let (_, coefs, _) = choose_auto(&mut pred, order, Coefs { set: CoefSet::Ints, max: 10, zero: true, zero_root: true, no_orbs: false }, &region, 4.0, false, f64::INFINITY);
+            let plan = Plan::new(order, &coefs, false).unwrap();
+            let dx = 2.0 * hw / 1079.0;
+            let re: Vec<f64> = (0..256).map(|c| cr + dx * (c as f64 - 128.0)).collect();
+            let im: Vec<f64> = (0..144).map(|r| ci - dx * (r as f64 - 72.0)).collect();
+            let (m, ratio) = choose(&plan, &re, &im);
+            assert_eq!(matches!(m, Method::Tiles { .. }), want, "order {order} max {} at {cr}+{ci}i, half-height {hw}: {m:?}", coefs.max);
+            if want {
+                assert!(ratio < 0.2, "order {order} max {}: tiles predicted only {:.1}x faster", coefs.max, 1.0 / ratio);
+                assert!(work_per_pixel(&plan, &re, &im) < 0.2 * plan.steps());
+            }
+        }
+    }
+
+    /// A render comes out exactly the same on any number of threads (which thread
+    /// renders which rows or tiles varies), so paused videos resume seamlessly.
+    #[test]
+    fn renders_do_not_depend_on_threads() {
+        let views = [(Coefs::ints(60), (0.37, 2e-5), 1e-4), (Coefs::ints(60), (-0.3, 0.8), 1e-3), (Coefs::ints(300), (-0.62, 0.71), 1e-7)];
+        for (coefs, (cr, ci), width) in views {
+            let plan = Plan::new(3, &coefs, false).unwrap();
+            let (w, h) = (64, 48);
+            let dx = width / (w - 1) as f64;
+            let re: Vec<f64> = (0..w).map(|c| cr + dx * (c as f64 - w as f64 / 2.0)).collect();
+            let im: Vec<f64> = (0..h).map(|r| ci - dx * (r as f64 - h as f64 / 2.0)).collect();
+            for m in [Method::Rows, Method::tiles(8)] {
+                let go = |threads| render_with(&plan, re.clone(), im.clone(), threads, &AtomicBool::new(false), &AtomicUsize::new(0), m).unwrap();
+                let (a, b) = (go(1), go(5));
+                assert!(a.coeffs == b.coeffs && a.residual == b.residual, "{coefs:?} at {cr}+{ci}i, {m:?}");
+            }
         }
     }
 
@@ -1993,7 +2352,7 @@ mod tests {
             let mut renders = Vec::new();
             let methods: &[Option<Method>] = match w * h > 100_000 {
                 true => &[Some(Method::Rows), None],
-                false => &[Some(Method::Rows), None, Some(Method::Tiles(16)), Some(Method::Tiles(48))],
+                false => &[Some(Method::Rows), None, Some(Method::tiles(16)), Some(Method::tiles(48))],
             };
             for &method in methods {
                 let t = std::time::Instant::now();
@@ -2031,8 +2390,85 @@ mod tests {
                     (m, t.elapsed().as_secs_f64())
                 };
                 let ((_, rows), (m, auto)) = (time(Some(Method::Rows)), time(None));
-                let forced: Vec<String> = [16, 32, 64].iter().map(|&s| format!("{s}: {:.3}", time(Some(Method::Tiles(s))).1)).collect();
+                let forced: Vec<String> = [16, 32, 64].iter().map(|&s| format!("{s}: {:.3}", time(Some(Method::tiles(s))).1)).collect();
                 println!("max {max:5}, width {width:e}: rows {rows:.3} s, {m:?} {auto:.3} s ({:.1}x); tiles {}", rows / auto, forced.join(", "));
+            }
+        }
+    }
+
+    /// Times views along two zooms with auto max coefficients (an order 4 one and an
+    /// order 3 one, each at the max coefficient auto picks for a 1080p frame): pixel by
+    /// pixel, the automatic choice, and forced tile sizes, with the shortlist size at
+    /// the middle tile.
+    /// cargo test --release --lib bench_auto -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_auto() {
+        use crate::common::choose_auto;
+        use crate::density::Predictor;
+        let threads = thread::available_parallelism().map_or(4, |n| n.get());
+        let paths: [(usize, (f64, f64), &[f64]); 2] = [
+            (4, (-0.05232559147313382, 0.9869174583181698), &[0.2, 2e-2, 2e-3, 2e-4, 2e-5, 3e-6]),
+            (3, (0.2603648424543947, 0.9663687306646471), &[0.19, 1e-3, 1e-5, 1e-6, 1e-7]),
+        ];
+        let frame = 1920.0 * 1080.0;
+        let mut pred = Predictor::new();
+        for (order, (cr, ci), hws) in paths {
+            for &hw in hws {
+                // a 1920 x 1080 frame of half-height hw
+                let hx = hw * 16.0 / 9.0;
+                let region = Region { re: (cr - hx, cr + hx), im: (ci - hw, ci + hw), width: 1920 };
+                let base = Coefs { set: CoefSet::Ints, max: 10, zero: true, zero_root: true, no_orbs: false };
+                let (_, coefs, _) = choose_auto(&mut pred, order, base, &region, 4.0, false, f64::INFINITY);
+                let plan = Plan::new(order, &coefs, false).unwrap();
+                let dx = 2.0 * hw / 1079.0;
+                let axes = |w: usize, h: usize| -> (Vec<f64>, Vec<f64>) {
+                    ((0..w).map(|c| cr + dx * (c as f64 - w as f64 / 2.0)).collect(), (0..h).map(|r| ci - dx * (r as f64 - h as f64 / 2.0)).collect())
+                };
+                // microseconds per pixel
+                let time = |m: Method, (re, im): (Vec<f64>, Vec<f64>)| {
+                    let px = (re.len() * im.len()) as f64;
+                    let t = std::time::Instant::now();
+                    render_with(&plan, re, im, threads, &AtomicBool::new(false), &AtomicUsize::new(0), m).unwrap();
+                    t.elapsed().as_secs_f64() / px * 1e6
+                };
+                let (re, im) = axes(384, 96);
+                let c = costs(&plan, &re, &im);
+                let auto = c.method;
+                let rows = time(Method::Rows, axes(96, 24));
+                let chosen = time(auto, axes(384, 96));
+                println!(
+                    "order {order}, half-height {hw:e}, max {}: {:.2e} steps; rows {rows:.2} us/px (1080p {:.1} s), {auto:?} {chosen:.2} us/px (1080p {:.1} s)",
+                    coefs.max,
+                    plan.steps(),
+                    rows * frame * 1e-6,
+                    chosen * frame * 1e-6
+                );
+                println!(
+                    "   work per pixel: rows {:.0} ({:.2} ns each), chosen {:.0} (predicted {:.1}x, got {:.1}x), shortlist {}",
+                    c.rows,
+                    rows * 1e3 / c.rows,
+                    c.chosen,
+                    c.rows / c.chosen,
+                    rows / chosen,
+                    c.shortlist
+                );
+                // the shortlist at the middle of a tile of each size, and the time
+                let mut solver = Solver::new(&plan);
+                let x0 = C64::new(cr, ci);
+                let mut out = vec![0; plan.nterms];
+                let r0 = solver.solve(x0, Some(&plan.any_poly()), &mut out);
+                let mut line = String::new();
+                for side in [6, 8, 12, 16, 24, 32, 48] {
+                    let h = (side - 1) as f64 * dx * std::f64::consts::FRAC_1_SQRT_2;
+                    let a = x0.norm2().sqrt() + h;
+                    let reach = (r0 + 2.0 * plan.slope(a) * h) * (1.0 + 1e-9) + 2.0 * plan.tol_upto(a);
+                    let mut hits = Vec::new();
+                    let n = if solver.collect(x0, reach, 1 << 18, &mut hits) { format!("{}", hits.len() / plan.nterms) } else { "over".into() };
+                    let us = time(Method::Tiles { side, cap: 1 << 16 }, axes(384, 96));
+                    line += &format!("  {side}: {us:.2} us/px ({n} polys)");
+                }
+                println!("   tiles{line}");
             }
         }
     }

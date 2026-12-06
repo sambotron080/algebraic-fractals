@@ -70,3 +70,16 @@ pub fn new_project(shared: &Shared, explorer: &Explorer, group: Option<usize>) -
     p.colouring.number_line = explorer.number_line;
     p
 }
+
+/// A new video project with the explorer's settings and colours, panning along `path`
+/// (a stretch of a line of stars) with frames of half-height `hw`. Returns it and the
+/// status message.
+pub fn line_project(shared: &Shared, explorer: &Explorer, path: algfrac::lines::LocusPath, hw: f64) -> (VideoProject, String) {
+    let ((a, b), (c, d)) = (path.start(), path.end());
+    let stops = vec![("start".to_string(), View { cr: a, ci: b, hw }), ("finish".to_string(), View { cr: c, ci: d, hw })];
+    let s = &explorer.search;
+    let mut p = VideoProject::new("line pan", stops, s.order, s.coefs, explorer.target_density, explorer.style, &shared.videos_dir);
+    p.colouring.number_line = explorer.number_line;
+    let msg = p.set_follow(0, Some(path));
+    (p, format!("A new project. {msg}"))
+}

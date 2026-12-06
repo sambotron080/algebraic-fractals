@@ -184,6 +184,16 @@ pub struct VideoWindow {
     save_as: Option<String>,
     /// close the window (set when it should go)
     pub close: bool,
+    /// looking for a line of stars for a segment to follow
+    follow_job: Option<FollowJob>,
+}
+
+/// Looking for the line of stars through segment `seg`'s waypoints (as they were).
+struct FollowJob {
+    seg: usize,
+    stops: (View, View),
+    rx: mpsc::Receiver<Result<algfrac::lines::LocusPath, String>>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl VideoWindow {
@@ -222,6 +232,7 @@ impl VideoWindow {
             pending: None,
             save_as: None,
             close: false,
+            follow_job: None,
         }
     }
 
@@ -344,6 +355,7 @@ impl VideoWindow {
     /// and preview wait until it's open again).
     pub fn poll(&mut self, ctx: &egui::Context, shared: &mut Shared, open: bool) {
         self.poll_render(ctx);
+        self.poll_follow();
         if self.paused.as_ref().is_none_or(|p| p.0 != self.project.name) {
             self.paused = Some((self.project.name.clone(), VideoJob::paused(&self.project.name).and_then(Result::ok)));
         }
@@ -353,6 +365,47 @@ impl VideoWindow {
         self.refresh_auto(shared);
         self.poll_strip(shared);
         self.poll_preview(shared);
+    }
+
+    // ---- following a line of stars ----
+
+    /// Starts looking for the line of stars for segment i to follow (in the background:
+    /// it renders a small patch around waypoint i).
+    fn find_follow(&mut self, i: usize, shared: &Shared) {
+        if let Some(j) = self.follow_job.take() {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (p, c2, threads, ctx) = (self.project.clone(), cancel.clone(), shared.threads, shared.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(p.find_follow(i, threads, &c2));
+            repaint_now(&ctx);
+        });
+        let stops = (self.project.frames.path.stops[i], self.project.frames.path.stops[i + 1]);
+        self.follow_job = Some(FollowJob { seg: i, stops, rx, cancel });
+        self.say(format!("Looking for a line of stars through waypoints {} and {}...", i + 1, i + 2));
+    }
+
+    /// Takes the line found, if the waypoints haven't moved meanwhile.
+    fn poll_follow(&mut self) {
+        let Some(job) = &self.follow_job else { return };
+        let res = match job.rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("the search for a line stopped".into()),
+        };
+        let job = self.follow_job.take().unwrap();
+        let p = &self.project.frames.path;
+        let same = job.seg + 1 < p.stops.len() && (p.stops[job.seg], p.stops[job.seg + 1]) == job.stops;
+        match res {
+            Ok(_) if !same => self.say("The waypoints moved while looking for a line: tick follow line again"),
+            Ok(line) => {
+                let s = self.project.set_follow(job.seg, Some(line));
+                self.say(s);
+            }
+            Err(e) => self.say(e),
+        }
     }
 
     // ---- the waypoint strip ----
@@ -1030,8 +1083,8 @@ with the settings it was started with", done + 1))
         }
         let fps = self.project.output.fps as f64;
         let mut op: Option<Box<dyn FnOnce(&mut VideoProject) -> Option<usize>>> = None;
-        egui::Grid::new("waypoints").num_columns(8).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
-            for h in ["#", "name", "centre", "half-width", "pan to the next", "keep flower size", "to the next", ""] {
+        egui::Grid::new("waypoints").num_columns(9).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+            for h in ["#", "name", "centre", "half-width", "pan to the next", "keep flower size", "follow line", "to the next", ""] {
                 ui.strong(h);
             }
             ui.end_row();
@@ -1090,9 +1143,39 @@ with the settings it was started with", done + 1))
                         self.project.frames.path.flower.resize(n - 1, false);
                         self.project.frames.path.flower[i] = keep;
                     }
+                    let line = self.project.frames.path.follows(i);
+                    let looking = self.follow_job.as_ref().is_some_and(|j| j.seg == i);
+                    let mut follow = line.is_some() || looking;
+                    let tip = match line {
+                        Some(l) => format!(
+                            "The pan to the next waypoint follows a line of stars (the roots of the polynomials p + t·q\n\
+                             for q = {}, {} of them on the way). Untick to go straight.",
+                            algfrac::lines::poly_text(&l.pencil.q),
+                            l.beads()
+                        ),
+                        None if looking => "Looking for a line of stars through both waypoints...".to_string(),
+                        None => "Make the pan to the next waypoint follow a line of stars through both waypoints,\n\
+                                 moving both exactly onto it. Put them on the line first: in the explorer, turn on\n\
+                                 📐 Lines, right-click on the line → Centre on the line here, then Set to the explorer's\n\
+                                 view. The finish only has to be within a tenth of a frame height of the same line."
+                            .to_string(),
+                    };
+                    let resp = ui.checkbox(&mut follow, "").on_hover_text(tip);
+                    if resp.changed() {
+                        if follow {
+                            self.find_follow(i, shared);
+                        } else {
+                            if let Some(j) = self.follow_job.take() {
+                                j.cancel.store(true, Ordering::Relaxed);
+                            }
+                            let s = self.project.set_follow(i, None);
+                            self.say(s);
+                        }
+                    }
                     let steps = self.project.frames.path.steps(i);
                     ui.weak(format!("{steps} frames ({})", duration_text(steps as f64 / fps)));
                 } else {
+                    ui.label("");
                     ui.label("");
                     ui.label("");
                     ui.label("");
@@ -1122,6 +1205,13 @@ with the settings it was started with", done + 1))
         });
         if (0..n).any(|i| self.edits[i].2 != self.project.frames.path.stops[i]) {
             ui.colored_label(Color32::LIGHT_RED, "can't read a centre or half-width (highlighted)");
+        }
+        let off: Vec<String> = (0..n).filter(|&j| self.project.off_line(j) > 1.0).map(|j| format!("{}", j + 1)).collect();
+        if !off.is_empty() {
+            ui.weak(format!(
+                "Waypoint {} is more than a frame height off the line its pan follows: tick follow line off and on again to put it back",
+                off.join(", ")
+            ));
         }
         ui.add_space(6.0);
         let sel = self.sel.min(n - 1);
@@ -1174,7 +1264,7 @@ with the settings it was started with", done + 1))
                 let base = if self.project.name.trim().is_empty() { "video".to_string() } else { self.project.name.trim().to_string() };
                 let name = (1..).map(|i| if i == 1 { base.clone() } else { format!("{base} {i}") }).find(|n| !shared.groups.iter().any(|g| &g.name == n)).unwrap();
                 let p = &self.project;
-                let locations = (0..n).map(|i| Location { name: p.names[i].clone(), view: p.frames.path.stops[i] }).collect();
+                let locations = (0..n).map(|i| Location { name: p.names[i].clone(), view: p.frames.path.stops[i], render: None }).collect();
                 shared.groups.push(Group { name: name.clone(), locations });
                 let s = match shared.store_groups() {
                     Ok(()) => format!("Saved {n} locations in the group '{name}'"),
@@ -1423,12 +1513,14 @@ with the settings it was started with", done + 1))
                     ui.selectable_value(&mut f.shape, s, s.name());
                 }
             });
+            // the same size in the new shape
+            f.height = f.shape.fit(f.height);
             ui.end_row();
             ui.label("Resolution");
             let ratio = f.shape.ratio();
             let w = move |h: usize| frame_width(h, ratio);
             egui::ComboBox::from_id_salt("res").selected_text(format!("{} x {}", w(f.height), f.height)).show_ui(ui, |ui| {
-                for h in HEIGHTS {
+                for h in f.shape.heights() {
                     ui.selectable_value(&mut f.height, h, format!("{} x {h}", w(h)));
                 }
             });

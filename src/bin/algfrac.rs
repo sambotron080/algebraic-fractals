@@ -28,6 +28,8 @@ SEARCH:
   --maxcoef M           coefficients in [-M, M]         (default 8)
   --nozero              don't allow 0 as a coefficient (every power is used)
   --zeroroot            allow c0 = 0, so that X = 0 counts as a root
+  --noorbs              skip polynomials with a repeated root (no orbs: the smooth
+                        glows that squares of simple polynomials make around their roots)
   --coefs SET           which coefficient sizes are allowed, each with either sign
                         (default ints):
                           ints        1, 2, 3, 4, ...      primes  1, 2, 3, 5, 7, 11, ...
@@ -39,9 +41,13 @@ SEARCH:
 
 IMAGE:
   --width W             image width in pixels; height follows the aspect ratio (default 512)
-  --colour pow|log|len|hgt
+  --colour pow|log|len|hgt|fft|acf|radon|logpolar
                         1/residual^n, -log(residual), polynomial length (sum |ci|)
-                        or height (max |ci|)                          (default log)
+                        or height (max |ci|)                          (default log);
+                        or a transform of the 1/residual^n picture: its Fourier
+                        spectrum, autocorrelation, Radon transform (lines) or
+                        log-polar view
+                        (--max and --min then apply to the transform's values)
   --n N                 exponent for --colour pow, and for shading     (default 1)
   --max P               brightness percentile mapped to full brightness (default 99.5)
                         (--clip P is the same)
@@ -266,6 +272,7 @@ fn parse_args() -> Result<Config, String> {
             "sharp" => Some(cfg.style.smooth = false),
             "nozero" => Some(cfg.coefs.zero = false),
             "zeroroot" => Some(cfg.coefs.zero_root = true),
+            "noorbs" => Some(cfg.coefs.no_orbs = true),
             _ => None,
         };
         if flag.is_some() {
@@ -297,7 +304,7 @@ fn parse_args() -> Result<Config, String> {
                 cfg.style.by = ColourBy::ALL
                     .into_iter()
                     .find(|b| b.short() == val.to_lowercase())
-                    .ok_or(format!("--colour must be pow, log, len or hgt, got '{val}'"))?
+                    .ok_or(format!("--colour must be pow, log, len, hgt, fft, acf, radon or logpolar, got '{val}'"))?
             }
             "n" => cfg.style.n = num(val)?,
             "clip" | "max" => cfg.style.high = num(val)?,
@@ -430,7 +437,8 @@ fn main() {
     eprintln!("  done in {:.2}s ({:.0} px/s)", el, (w * h) as f64 / el);
     let png_path = format!("{}.png", cfg.out);
     let mut rgb = colourise(&r, &Stats::new(&r), &cfg.style);
-    if cfg.number_line {
+    // (a transform isn't a picture of the plane)
+    if cfg.number_line && cfg.style.by.transform().is_none() {
         algfrac::numberline::draw(&mut rgb, r.width, r.height, &cfg.region);
     }
     if let Err(e) = write_png(&png_path, r.width, r.height, &rgb) {

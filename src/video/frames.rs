@@ -4,7 +4,7 @@
 
 use super::reuse::{self, rung_between, Geom, PatchPlan};
 use super::{cross_fade, downsample, fade_between, frame_region, frame_width, held_scale, max_at, ZoomPath};
-use crate::colour::{colourise_with, ColourBy, Levels, Scale, Stats, Style};
+use crate::colour::{colourise_with, transform_rgb, ColourBy, Levels, Scale, Stats, Style};
 use crate::common::{choose_auto, View, MAX_COEF};
 use crate::density::Predictor;
 use crate::engine::{work_per_pixel, Coefs, Plan, Region, Render};
@@ -34,15 +34,19 @@ pub type Job = (i32, Vec<f64>, Vec<f64>, f64);
 pub enum Shape {
     Wide,
     Square,
+    /// 9:16, upright, for phones
+    Portrait,
 }
 
 impl Shape {
-    pub const ALL: [Shape; 2] = [Shape::Wide, Shape::Square];
+    pub const ALL: [Shape; 3] = [Shape::Wide, Shape::Square, Shape::Portrait];
 
+    /// Width / height.
     pub fn ratio(self) -> f64 {
         match self {
             Shape::Wide => 16.0 / 9.0,
             Shape::Square => 1.0,
+            Shape::Portrait => 9.0 / 16.0,
         }
     }
 
@@ -50,6 +54,7 @@ impl Shape {
         match self {
             Shape::Wide => "16:9 (widescreen)",
             Shape::Square => "square",
+            Shape::Portrait => "9:16 (portrait phone)",
         }
     }
 
@@ -58,7 +63,24 @@ impl Shape {
         match self {
             Shape::Wide => "16:9",
             Shape::Square => "1:1",
+            Shape::Portrait => "9:16",
         }
+    }
+
+    /// The frame heights offered: `HEIGHTS`, or for portrait the heights whose widths
+    /// are `HEIGHTS` (640 x 360 upright is 360 x 640), so the sizes match up.
+    pub fn heights(self) -> [usize; 6] {
+        match self {
+            Shape::Portrait => HEIGHTS.map(|h| super::frame_width(h, 16.0 / 9.0)),
+            _ => HEIGHTS,
+        }
+    }
+
+    /// Frame height `h` (offered for any shape) as this shape's equivalent: the same
+    /// place in its list, or 720p's if it's in none.
+    pub fn fit(self, h: usize) -> usize {
+        let i = [Shape::Wide, Shape::Portrait].iter().find_map(|s| s.heights().iter().position(|&x| x == h)).unwrap_or(2);
+        self.heights()[i]
     }
 }
 
@@ -192,7 +214,13 @@ impl Frames {
 
     /// Frame `k`'s pixels, from its renders (as `jobs` describes them, each with its
     /// percentiles and weight), each on the scale `scale` gives it.
+    /// A transform is taken of the finished frame: the renders make its picture.
     pub fn finish(&self, k: usize, renders: &[(Render, Stats, f64)], style: &Style, scale: &dyn Fn(&Stats) -> Scale) -> Vec<u8> {
+        let rgb = self.picture(k, renders, &style.input(), scale);
+        transform_rgb(&rgb, self.width(), self.height, style)
+    }
+
+    fn picture(&self, k: usize, renders: &[(Render, Stats, f64)], style: &Style, scale: &dyn Fn(&Stats) -> Scale) -> Vec<u8> {
         if self.reuse {
             // each render averaged down in linear light, then cross-faded in display brightness
             let g = self.geom(k);
@@ -355,7 +383,7 @@ impl Colouring {
     /// these settings give them, with the number line if there is one.
     pub fn frame(&self, f: &Frames, k: usize, renders: &[(Render, Stats, f64)], levels: &[WaypointLevels]) -> Vec<u8> {
         let mut rgb = f.finish(k, renders, &self.style, &|st| self.scale(&f.path, levels, k, st));
-        if self.number_line {
+        if self.number_line && self.style.by.transform().is_none() {
             numberline::draw(&mut rgb, f.width(), f.height, &f.region(k));
         }
         rgb
@@ -438,6 +466,20 @@ pub fn duration_text(secs: f64) -> String {
 mod tests {
     use super::*;
     use crate::engine::{render, CoefSet};
+
+    /// Portrait frames are the widescreen ones on their side, and changing shape keeps
+    /// the size.
+    #[test]
+    fn portrait_sizes() {
+        let p = Shape::Portrait;
+        for (&h, &ph) in HEIGHTS.iter().zip(&p.heights()) {
+            assert_eq!((super::super::frame_width(ph, p.ratio()), ph), (h, super::super::frame_width(h, 16.0 / 9.0)));
+        }
+        assert_eq!(p.fit(1080), 1920);
+        assert_eq!(Shape::Wide.fit(1920), 1080);
+        assert_eq!(Shape::Square.fit(1080), 1080);
+        assert_eq!(p.fit(999), 1280);
+    }
 
     /// Keep flower size sets the next waypoint's max coefficient in proportion to the
     /// zoom, overriding auto there, and auto carries on from it.

@@ -30,17 +30,22 @@ The [user guide](docs/USER-GUIDE.md) explains everything.
 **The explorer** (the main window):
 - click to zoom, with the order, max coefficient, root density and resolution always on screen, and the rest in popups;
 - recolour instantly, with 23 colormaps and image-editing sliders;
+- show a transform of the picture instead: its Fourier spectrum, autocorrelation, Radon transform (which straight lines the points line up along) or a log-polar view;
 - predict how dense the stars will be before rendering, and choose the order or max coefficient to keep that density steady as you zoom;
 - hover to see the polynomial behind every point;
+- find and draw the lines of stars in the picture (strings of beads: the magnetic-field curves around flowers, the unit circle at high orders), and right-click one to start a video panning along it;
+- hide orbs: skip the polynomials with a repeated root, whose glow otherwise covers the stars around simple numbers as you zoom in;
 - an optional number line along the real axis, whose labels follow the zoom (in saved images and videos too);
-- save PNGs, and save locations in groups (e and π come ready-saved).
+- square, widescreen and portrait phone-screen images (for wallpapers), or fill the window;
+- save PNGs, and save locations in groups, each with its render, so going back opens it at once (e and π come ready-saved).
 
 **The video window:**
 - a path from a start, through any number of waypoints, to a finish: taken from a group of locations, or added from the explorer's view;
 - a small render of every waypoint, always in view, that updates as you change the settings;
 - each waypoint's max coefficient chosen automatically or by hand, with the frames between following a smooth curve and new stars fading in; or **keep flower size** to dive into a flower while it stays the same size on screen;
+- **follow line**: a pan that follows a line of stars exactly, along its curve;
 - one colouring for the whole video, with the brightness and the length/height colour scale held steady if you like;
-- fast: each part of the plane is rendered once and shared by the frames that show it (about 6 times faster for zooms), and deep views share one search per tile of pixels, so a 720p frame 10⁻⁷ wide with coefficients up to 3000 takes a fraction of a second;
+- fast: each part of the plane is rendered once and shared by the frames that show it (about 6 times faster for zooms), and neighbouring pixels share one search per tile, so a deep 1080p frame with auto coefficients in the hundreds (order 4) or tens of thousands (order 3) takes seconds rather than hours;
 - MP4 (H.264) and/or PNG frames, up to 4K, with optional anti-aliasing;
 - projects that save every setting, to render now, later, or from the command line;
 - pause a long render and resume it later, even after closing the program.
@@ -98,6 +103,23 @@ Each quadratic number has its own lattice, so each flower is different. The left
 - **Order 2 is rigid.** The complex roots of a quadratic, (−b ± i√(4ac − b²)) / 2a, always have a *rational* real part −b/2a. So every one of them sits on a vertical line at a fraction.
 - **Order 3 is the first free order.** A cubic with a complex pair of roots also has one real root r. The real part of the pair is (s − r)/2, where s = −b/a is rational and r is usually irrational, so the stars leave the lines. But there are few enough cubics that they still arrange themselves around the quadratic numbers, as their flowers. An order-3 image shows the structure of the quadratic numbers, drawn by the cubics around them.
 - **Higher orders become texture.** Many more polynomials fill the plane and drown out the individual flowers. The roots also drift towards the unit circle |z| = 1: by theorems of Erdős–Turán and Bilu, the roots of polynomials with small coefficients spread evenly around it as the degree grows. Near the circle, with tiny coefficients, a different structure appears: lacy fractals like the "dragon" sets of iterated function systems.
+
+### Lines of stars: strings of beads
+
+Stars often line up along curves. Around a flower they curve out of it like the field lines of a magnet, and at high orders the unit circle is a bright line.
+
+**Strings of beads.** Take a sequence of polynomials p, p + q, p + 2q, … with a small step q. Each member has a root, and from one member to the next the root moves along a smooth curve: the curve where p(z)/q(z) is a real number. So the sequence puts stars like beads along that curve. A step with small coefficients lets many members fit within the max coefficient, and similar sequences add beads to nearly the same curve, so the line shows.
+
+**The magnetic field around a flower.** Near a flower's centre β, the stars are about β − λ/μ, with μ on a grid (see the flowers above). A row of the grid is a string of beads whose step is β's quadratic times a small polynomial. Dividing by it bends the row into a circle through β. A whole family of parallel rows gives circles that all touch at β, smaller and smaller: the field lines of a magnet.
+
+**The unit circle.** If p and q both read the same backwards (they are palindromic), p(z)/q(z) is real all round the unit circle, so their beads lie exactly on it.
+
+**Finding them.** The explorer finds these lines among the stars of the picture, rather than predicting them:
+- it looks for steps q that link many neighbouring stars;
+- it traces each curve across the view;
+- it keeps a curve only if several times as many stars lie on it as would by chance.
+
+A video can pan exactly along one. The [developer guide](docs/DEVELOPER.md#lines-of-stars) has the details.
 
 ### Symmetries: every region is different, but motifs recur
 

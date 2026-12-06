@@ -75,9 +75,12 @@ A version tag (`v0.3.0`, …) runs [.github/workflows/release.yml](../.github/wo
 |---|---|
 | [src/engine.rs](../src/engine.rs) | the search: `Coefs` (which coefficients), `Plan`, the direct (`Walk`) and lattice (`LatWalk`) searches, the tiled renderer for deep views (`Tiler`), `Region`, `render()`, `render_axes()`, `Render`, tests. No dependencies. |
 | [src/colour.rs](../src/colour.rs) | turning a `Render` into RGB: what to plot (`ColourBy`), scaling (`Style`), colormaps, per-render `Stats`, `Levels` and `Scale` |
+| [src/saved.rs](../src/saved.rs) | saved locations' renders (`renders\<id>.afr`: "AFR1", the settings text it was shown with, then the render as a zlib-compressed `.algf`). A location's line in `locations.tsv` ends with its id; `common::store_groups` deletes the files no location refers to (`prune`). The explorer writes one in the background when a location is saved (`Explorer::keep_render`), and opening the location reads it in the background and takes on its search, shape, size, colours and number line (`Explorer::restore`), without letting auto order / max coefficient re-render it. About 0.2 s each way and 26 MB for a 1080 × 2400 order-5 render (`saved_size`). |
+| [src/transform.rs](../src/transform.rs) | the whole-image transforms shown instead of the picture (Fourier spectrum, autocorrelation, Radon, log-polar) and the DFT they use (radix 2 and Bluestein) |
 | [src/density.rs](../src/density.rs) | predicting how many algebraic numbers a view will contain, before rendering it (`Predictor`; see below) |
 | [src/common.rs](../src/common.rs) | `View`, saved locations and groups (`locations.tsv`; `add_constants` adds e and π once), bringing in the old programs' places (`OldPlace`), number parsing and formatting, the auto order / max coefficient (`choose_auto`), default folders |
 | [src/numberline.rs](../src/numberline.rs) | the number line: tick steps and labels for any zoom (`ticks`), drawn onto RGB or egui pixels (`draw`, `draw_pixels`) with egui's Hack font through `ab_glyph`. The explorer bakes it into its texture, so saved images match; videos draw it per frame (`Colouring::frame`) |
+| [src/lines.rs](../src/lines.rs) | the lines of stars (see [Lines of stars](#lines-of-stars)): progressions and their root loci (`Pencil`), finding the lines in a render (`stars_of`, `find_families`, `find_lines`), and the stretch a video follows (`LocusPath`, `path_between`) |
 | [src/icon.rs](../src/icon.rs) | the icon: the lotus flower around (−1)^(1/3), rendered at any size (`examples/make_icon.rs` writes `assets/icon.ico` and `icon.png`; `build.rs` puts the `.ico` into the `.exe`) |
 | [src/settings.rs](../src/settings.rs) | the remembered settings (`settings.tsv`) |
 | [src/png.rs](../src/png.rs) | minimal PNG writers: uncompressed with no dependencies (the command line's), and compressed with `miniz_oxide` (the app's) |
@@ -95,6 +98,7 @@ A version tag (`v0.3.0`, …) runs [.github/workflows/release.yml](../.github/wo
 | [src/app/widgets.rs](../src/app/widgets.rs) | controls used in several places: coefficient rows, colour controls, folder boxes |
 | [src/bin/algfrac.rs](../src/bin/algfrac.rs) | `algfrac.exe`: argument parsing, progress output, `.png` / `.algf` writing, and `algfrac video` |
 | [examples/density_check.rs](../examples/density_check.rs) | compares density predictions with exact root counts |
+| [examples/lines_check.rs](../examples/lines_check.rs) | finds and draws the lines of stars in a saved render (`.afr`), or prints the commonest steps between neighbouring stars (`steps`), to study them |
 | [tests/data/](../tests/data) | files in the old programs' formats, to check they still load |
 
 The library has no GUI code, so the command line and the tests use it without a window. Only `src/main.rs` and `src/app/` use `eframe`/`egui`.
@@ -108,6 +112,13 @@ The library has no GUI code, so the command line and the tests use it without a 
 ### What is searched
 
 [`Coefs`](../src/engine.rs) describes the allowed coefficients: a set of sizes (`CoefSet`: `Ints`, `Primes` = 1 and the primes, `Fibonacci`, `Odd`, `Triangular`, `Squares`, `Cubes`, `Powers2`; every set contains 1), a `max` on `|c|`, whether 0 is allowed (`zero`), and whether `c0` may be 0 (`zero_root`). `Plan::new` turns that into one sorted list of allowed values per power. `c0 = 0` is excluded unless `zero_root`, because then `p(x) = x·q(x)`, which only adds the root 0 (and lower-order polynomials scaled by `|X|`). With `zero_root`, the zero polynomial itself is skipped explicitly.
+
+**Hiding orbs (`no_orbs`).** A polynomial with a repeated root, such as the square of a quadratic, is tiny over a wide area around that root: near a double root `|p(X)| ≈ c·|X − β|²`, against `|p′|·|X − α|` near a simple root `α`. Once the max coefficient allows it, it is the best polynomial for every pixel there, a smooth glow with no stars in it. With `Coefs::no_orbs` the searches skip such polynomials:
+- **The direct and lattice searches** (`Walk::test`, `LatWalk::check`) check a candidate only when it would become the new best, which happens a few times per pixel. A candidate with a repeated root is passed over, and the search goes on with the old best's bound, so it still finds the best without one.
+- **Tiles** check each shortlisted polynomial the first time it would win a pixel, caching the answer for the tile. The shortlist still holds the best without a repeated root: the centre's best has none, and the reach comes from its residual.
+- **The test (`squarefree`):** `p` has a repeated root exactly when `p` and `p′` share a factor. Mod a prime that doesn't divide the leading coefficient, a shared factor stays shared. So if `gcd(p, p′)` is 1 mod any prime, `p` has no repeated root. A squarefree `p` looks otherwise only mod primes dividing its discriminant, so `p` is called non-squarefree only if it does mod three primes near 2³¹.
+
+`hiding_orbs_matches_brute` checks all three methods against brute force near i, where `(x² + 1)²` makes an orb at order 4. Hiding orbs costs nothing measurable at deep views. At the shallow order 3 home view, where the best changes more often during each pixel's search, it is about 25% slower.
 
 ### The problem with brute force
 
@@ -179,23 +190,28 @@ The lattice goes on the two largest terms: powers 0 and 1 for `|X| ≤ 1`, and `
 
 Real coefficients mean `p(conj X) = conj p(X)`, so the residual image is symmetric about the real axis. When a view is exactly symmetric (centre on the real axis), [`render()`](../src/engine.rs) computes only the top half and mirrors it.
 
-### Deep views: one search per tile
+### Tiles: one search per tile
 
-In a deep view, neighbouring pixels share their best polynomials. So [`render()`](../src/engine.rs) splits a deep view into square tiles, does one search per tile, and lets every pixel choose from that tile's shortlist.
+Neighbouring pixels share most of their candidate polynomials. So [`render()`](../src/engine.rs) usually splits the view into square tiles, does one search per tile, and lets every pixel choose from that tile's shortlist. This applies at almost every depth, including the density auto keeps, wherever a search is expensive enough to be worth sharing.
 
 **Why the shortlist is complete.** Take a tile with centre `X0`, where `h` is the distance to its furthest pixel. Any polynomial changes by at most `L·h` across the tile, where `L = Σ max|ci| · i · (|X0| + h)^(i−1)` (`Plan::slope`). If the best value at `X0` is `r0`:
 - every pixel `X` has a polynomial (X0's winner) with `|p(X)| ≤ r0 + L·h`;
 - so X's winner `w` has `|w(X0)| ≤ |w(X)| + L·h ≤ r0 + 2·L·h`.
 
-**The tile search.** `Solver::collect` is the ordinary search (lattice or direct) run with a fixed reach: it lists every polynomial with `|p(X0)| ≤ r0 + 2·L·h` (plus the tie tolerance), instead of shrinking the reach to the best one found. Each pixel then evaluates just those polynomials and picks one by the same tie rule. The answers are the same as searching every pixel, apart from exact ties.
+**The tile search.** `Solver::collect` is the ordinary search (lattice or direct) run with a fixed reach: it lists every polynomial with `|p(X0)| ≤ r0 + 2·L·h` (plus the tie tolerance), instead of shrinking the reach to the best one found.
 
-**Choosing the tile size.**
-- `choose_method` samples the best value at 9 points of the view. It treats the values `p(X)` near 0 as random points, with a density estimated from that typical distance.
-- It sizes tiles to hold about 256 polynomials each, capped at 64 pixels across.
-- A tile that finds more than 4096 is split in four, down to 4 × 4 pixels, which are then searched pixel by pixel.
-- Views whose tiles would be under 8 pixels across are searched pixel by pixel. That covers shallow views, where neighbouring pixels have different winners.
+**Checking the shortlist.** It is sorted by `|p(X0)|`. A pixel `X` evaluates the shortlist in that order and stops once `|p(X0)|` exceeds the best so far plus `L·|X − X0|` and three tie tolerances. Since `|p(X)| ≥ |p(X0)| − L·|X − X0|`, no later polynomial can win (or tie). Pixels near the centre stop after a few candidates. The answers are the same as searching every pixel, apart from exact ties.
 
-**Where tiles don't help.** Near the real axis, values bunch up along a line, so a tile's shortlist would be huge. `choose_method` sees this and searches pixel by pixel there.
+**Choosing the tile size** ([`costs`](../src/engine.rs)). The work is counted, not timed: `Solver::work` counts the table entries built and looked at, and the queries made. So the choice depends only on the plan and the grid, and every render of a view comes out the same.
+- **Pixel by pixel:** it searches 8 pixels in a row at the middle of the view, each starting from its neighbour's polynomial, as `Rows` does.
+- **Tiles:** for each side in 3, 4, 6, 8, 12, 16, 24, 32, 48, 64 it runs a tile's two searches at the middle (the centre search and the collect). Each side costs `searches / side² + 0.015 · terms · shortlist + 10` per pixel. The last two terms are measured costs of checking the shortlist, and other per-pixel work, in the same units.
+- **The choice:** the cheapest side wins if it's at least 1.25× cheaper than searching each pixel. The sizes stop being tried once the shortlist passes 131 072, once they're 4× past the cheapest, or where the lattice search gives up.
+- **Overfull tiles:** a tile whose shortlist passes 4× the measured one is split in four, down to 2 × 2 pixels, which are searched pixel by pixel.
+- **Typical choices:** at auto's density this picks 6–8 px tiles in shallow views with small max coefficients, and 24–64 px tiles deep in, where a search costs 10⁵–10⁶ steps.
+
+**Where tiles don't help.** Near the real axis, the lattice search gives up, and a collect by the direct search costs far more than searching each pixel. So the choice stops there. Any tile whose centre search had to use the direct search is searched pixel by pixel instead.
+
+**Same result on any number of threads.** Each row or tile starts with fresh solver state (the lattice search's "gave up nearby, skip it" countdown is reset). So which thread rendered what before doesn't change the result, and a paused video resumes with identical frames.
 
 ### Parallelism
 
@@ -215,7 +231,7 @@ use algfrac::engine::{render, CoefSet, Coefs, Plan, Region};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 let plan = Plan::new(4, &Coefs::ints(32), false)?;           // order, coefficients, legacy
-// or e.g. Coefs { set: CoefSet::Squares, max: 100, zero: false, zero_root: true }
+// or e.g. Coefs { set: CoefSet::Squares, max: 100, zero: false, zero_root: true, no_orbs: false }
 let region = Region::square(1.9, 0.19, 0.16, 1024);           // centre re, im, half-width, width px
 let (cancel, rows) = (AtomicBool::new(false), AtomicUsize::new(0));
 let r = render(&plan, &region, 12, &cancel, &rows).unwrap();  // None only if cancelled
@@ -245,6 +261,19 @@ Recolouring 1024 × 1024 takes 4–8 ms on 12 cores, which keeps the GUI's displ
 | `Log` | `−ln res`, scaled from the `low` to the `high` percentile |
 | `Length` | `Σ|ci|`, scaled from the image's min to max (of their logs with `log_poly`) |
 | `Height` | `max|ci|`, scaled from the image's min to max (of their logs with `log_poly`) |
+| `Spectrum`, `Autocorr`, `Radon`, `LogPolar` | a transform of the whole picture (see below), scaled from its `low` to its `high` percentile |
+
+**Transforms** ([`transform.rs`](../src/transform.rs)) replace the picture with a whole-image transform of it.
+- **The picture.** It's the `Power` brightness `x` in 0..1 as `Style::input()` gives it: `n` and `smooth` from the style, with the default percentiles and no adjustments. `Scale::of` always uses `input()`, so a transform's `low` and `high` are free for its own values.
+- **The transforms:**
+  - **`Spectrum`:** `ln|F|`, where `F` is the 2D DFT of the picture less its mean, under a Hann window. The picture is laid on an `S × S` grid (`S = max(w, h)`) centred at the origin, so frequencies are equally spaced across and down, and only the `w × h` frequencies nearest 0 are computed. Values below the median are raised to it, because the speckle's nulls carry nothing, and that makes `low = 0` look right.
+  - **`Autocorr`:** `IDFT(|F|²)` on the `w × h` grid, centred and normalised to 1 at no offset. It's divided by the window's own autocorrelation (separable, summed directly), and faded out where that's under 2%.
+  - **`Radon`:** the sinogram, with `w` directions over half a turn and `h` signed distances out to half the diagonal. Each line is walked a pixel at a time along its major axis, interpolating between the two pixels either side, in a zero-padded copy laid out along that axis.
+  - **`LogPolar`:** about the centre, it's conformal (one row of `ln r` per column of angle), from the inscribed circle inwards, and stops 3 pixels from the centre.
+- **The DFT** is radix 2 for powers of two, otherwise Bluestein's chirp-z with power-of-two FFTs. The rows and columns run on all cores.
+- **Kept per render.** `Stats` keeps the last transform with its key (transform, `n`, `smooth`, the picture's scale), so changing only the colours doesn't take it again.
+- **Videos.** `Frames::finish` makes the frame's picture with `input()` (averaged and cross-faded as usual), then `transform_rgb` transforms the finished frame.
+- **Speed.** A 1080p transform takes about 0.4 s for `Spectrum` and `Autocorr`, 0.9 s for `Radon` and 40 ms for `LogPolar` (12 cores; `transform_speed`).
 
 The ends of these ranges form a `Scale` (`Stats::scale(style)`): the `ln(residual)` at the `high` and `low` percentiles, and the length and height ranges. `colourise` uses the render's own; `colourise_with` takes any. `Stats::levels()` keeps only what a scale needs (up to 16 385 percentiles and the ranges), and `Scale::mix` averages scales (`ln(residual)` linearly, lengths and heights geometrically). A video's **Steady brightness** and its length/height scale fixed from the waypoints use these (`video::held_scale`, see [Zoom videos](#zoom-videos)).
 
@@ -294,6 +323,60 @@ The first prediction for a new set of coefficients takes up to about 70 ms (samp
 
 ---
 
+## Lines of stars
+
+[src/lines.rs](../src/lines.rs) finds the curves that stars line up along. The explorer draws them (**📐 Lines**), and video segments can follow them. It finds them in a render rather than predicting them.
+
+An earlier version predicted the mirror lines of whole-number Möbius reflections. It matched only the unit circle, and drew many lines that weren't there.
+
+**Strings of beads.** For integer polynomials `p` and `q`, the progression `p + j·q` (`Pencil`) has a star at a root of each member. As `t` runs over the reals, the roots of `p + t·q` move along the root locus `{z : p(z)/q(z) ∈ ℝ}`. A small `q` lets many members fit within `M`.
+
+**Around a flower.** Take a quadratic number `β`, a root of `f`. Write `p = f·s + r`, so the stars are about `β − λ/μ`, with `μ = f′(β)·s(β)` on a 2-D lattice.
+- **Rows:** a row `μ₀ + j·v` of that lattice is a progression with step `f·s_v`.
+- **Circles:** inverting a row gives a circle through `β`, tangent there to the direction of `λ/v`.
+- **The field-line pattern:** parallel rows give circles all touching at `β`, with radii `R₁/k`.
+
+On a render around a root of `12x² − 7x + 5` (order 4, `M = 133`, half-width `1.5·10⁻⁴`, 1024²), the commonest steps between nearest-neighbour stars are all `f` times a short `s`:
+- `f·(2x² − x + 1)`: 2926 nearest pairs;
+- `f·(5x² − 3x + 2)`: 2779;
+- `f·(7x² − 4x + 3)`: 552.
+
+All three `s(β)` are multiples of `(1 + β)/12`, the lattice's shortest direction. Along a visible strand, consecutive stars come from different representatives of that row (they differ by multiples of `f`), so no single progression covers a whole strand. But each one's root locus runs along all of it: that is why the curve is traced right across the view rather than only between a chain's own stars.
+
+**The unit circle.** For palindromic `p` and `q` of degree `n`, `p(z) = zⁿ·conj p(z)` on `|z| = 1`, so `p/q` is real there. On an order 6 render deep on the unit circle (`M = 251`, half-width `3.8·10⁻⁸`, 1024²) the strongest line is the unit circle: 606 stars, 17× chance, step `7x⁶ + 2x⁵ + 68x⁴ − 22x³ + 68x² + 2x + 7`.
+
+**`stars_of(render)`.** These are the distinct best polynomials of the pixels. Each root is found by Newton's method from its lowest-residual pixel, and only roots inside the view are kept.
+
+**`find_families(stars, min_chain, limit)`.**
+- **Candidate steps:** for each star, its 8 nearest stars (from a grid) give differences `b ∓ a`. Each is divided by its gcd and sign-normalised, and the steps seen at least 6 times are kept.
+- **Chains:** for each step, stars are linked `p → p ± q`. The lookup allows for the renders' sign convention (the highest coefficient positive) and one missing member in a row.
+- **Families:** chains sharing a step form a family. A star belongs to the strongest family that has it.
+
+**`find_lines(stars, view, px, near, min_excess, min_stars, limit)`.**
+- **Candidates:** the 80 longest chains of each of 12 families.
+- **Tracing:** each one's root locus is traced from its middle star both ways (`Pencil::walk`: predictor–corrector continuation in `t`, steps at most half a pixel) until it leaves the view or runs into a root of `q`.
+- **Following the drift:** a visible strand is a bundle of nearly identical curves (different progressions with the same step), and its stars drift slowly off any one of them: 0.1 px off at the start, 0.4, 0.8, 1.2, 2 px off over a few hundred pixels, still evenly spaced. So the line follows them. For every star within `TRACK + 6` px it notes how far along the curve it is and how far to the side (signed). Then, going out both ways from the chain's middle star, each next star within `near` px of the line's current sideways offset is on the line and moves the offset half way to it (at most `TRACK` = 4 px). `drawn` is the curve shifted by that offset, interpolated between the stars that set it. Without this, lines broke into pieces wherever the drift passed `near`. With it, a dense test view (order 4, `M = 165`, 768², about 3 stars per 100 px²) went from lines in up to 9 pieces with up to 157 stars to whole lines with up to 199.
+- **On or beside:** stars 3–6 px from the drawn line measure the local density, giving `excess = on / (beside · near / 3)`.
+- **Keeping:** a curve is kept if `excess ≥ min_excess` (3) and it has at least `min_stars` stars. Then a greedy pass takes the line with the most stars not already on a chosen line.
+- **Drawing:** `parts` are the stretches from star to star, bridging gaps up to 4 times the line's typical spacing between its stars (at least 24 px, at most a quarter of the view), drawn 24 px past the end stars. Some lines' stars are 20–70 px apart, while a flower's empty middle is a far wider gap, so lines don't cross it.
+- **Speed:** about 0.5 s for 24k stars, and 1.2 s for 52k (1024²). The explorer runs it on a background thread for each shown render.
+
+**Following a line (`LocusPath`).**
+- **What it is:** the root of a progression from `(t0, z0)` to `t1`, with an arc-length table of about 2000 steps.
+- **Points along it:** `point_at(frac)` looks up `t` by length and finishes with Newton's method, so every point is on the locus, and the ends are exact.
+- **Editing:** `split`, `join` and `reversed` support the waypoint edits.
+- **Finding one (`VideoProject::find_follow`):**
+  - It renders a square one frame height across around the first waypoint, at the frame's pixel size and the waypoint's max coefficient (so the stars are as dense as in the video, a few per hundred pixels, which is what `find_lines` needs), and runs `find_lines` on it. If that finds nothing, it tries a square 2.5 times as wide (at most 1200 px).
+  - `path_between` walks the locus of each line whose drawn part passes within 0.1 frame heights of the first waypoint, beyond the square, and takes the one passing nearest both waypoints (within 0.1 frame heights of each). Nearest rather than strongest: a family's lines run side by side, a little apart.
+  - Around the root of `12x² − 7x + 5` (order 4, `M = 167`, half-width `3·10⁻⁵`, 360 px frames), a path found this way 1.4 frame heights long carried 4× as many stars within ¾ px as chance, in the first frame's render.
+- **Applying it:** `set_follow` moves both waypoints onto the ends.
+
+**Not covered.**
+- Lines too faint to beat 3× chance at the current max coefficient and zoom aren't drawn, even if they'd show at another one.
+- **Orbs** hide lines. A polynomial with a repeated root, such as the square of a flower's quadratic (`(12x² − 7x + 5)² = 144x⁴ − 168x³ + 169x² − 70x + 25`), is tiny all round that root, and once the max coefficient allows it (169 here) it is the best polynomial for every pixel in a wide area: a smooth glow with no stars in it, so no lines either. Zooming into a line near a flower raises auto's max coefficient and can bring one in. `no_orbs` (see [What is searched](#what-is-searched)) keeps the stars, and so the lines.
+
+---
+
 ## Zoom videos
 
 The video window (user guide: [Making a video](USER-GUIDE.md#making-a-video)) renders a zoom through a list of waypoints, one frame at a time. Everything except the window is in the library ([src/video/](../src/video)), so the command line renders the same videos.
@@ -312,6 +395,7 @@ steps = ceil( max( |ln(h0/h1)| / ln(rate),  P / s ) )
 
 frames, which keeps both the zoom and the pan within their speeds.
 - **Waypoints:** each one is shown exactly, at frame `stop_frame(i)`. `locate(k)` gives the segment and fraction for any frame.
+- **Following a line** (`line[i]`, a [`LocusPath`](../src/lines.rs)): the centre goes along the line instead of straight. It sits at `point_at(1 − a)`, where `a = (h − h1)/(h0 − h1)` is the fraction above. Each stop's offset from the path's end, `c − p`, is blended in linearly, so the ends are exactly the stops even if one was moved later. `|c1 − c0|` in `P` becomes the length along the line plus the change in offset (`ZoomPath::distance`), so the pan speed is measured along the curve. `VideoProject::find_follow` finds it and `set_follow` applies it (see [Lines of stars](#lines-of-stars)).
 - **Frame size:** the half-width is half the frame's *height*. Widescreen frames widen the region to the frame's aspect ratio ([`frame_region`](../src/video/mod.rs)).
 
 **The max coefficient between waypoints.** It's set at the waypoints, and every frame between takes a value from a curve through them, with the frame number as x. The curve is monotone cubic Hermite interpolation ([`smooth`](../src/video/mod.rs): PCHIP, with Fritsch–Carlson slopes). It has no kinks at the waypoints, never overshoots, rises or falls steadily wherever the waypoint values do, levels off where they turn, and is a straight line through collinear points.
@@ -404,7 +488,7 @@ Every stop part way is a pause: the video so far is finished and playable, and `
 
 The app reads the project's `.afpaused` file when its name changes, and the command line reads it in `video()`. Both use the same file, so either can resume a video paused in the other.
 
-**Video projects** ([project.rs](../src/video/project.rs)) are `key<tab>value` text files, `projects/<name>.afvideo` in the settings folder, with one `wp` line per waypoint (name, centre, half-width, max coefficient, auto, pan speed and keep-flower to the next). Unknown keys are ignored and missing ones take their defaults, so files move freely between versions. The old video maker's `.path` files open as new projects, with their first waypoint's colouring for the whole video.
+**Video projects** ([project.rs](../src/video/project.rs)) are `key<tab>value` text files, `projects/<name>.afvideo` in the settings folder, with one `wp` line per waypoint (name, centre, half-width, max coefficient, auto, pan speed, keep-flower and the followed line to the next: `p;q;t0;re;im;t1`, see `LocusPath::to_text`, or blank). Unknown keys are ignored and missing ones take their defaults, so files move freely between versions. The old video maker's `.path` files open as new projects, with their first waypoint's colouring for the whole video.
 
 **Licensing.** OpenH264's source is BSD-licensed. H.264 itself is covered by patents. Cisco pays the licence fees only for its own prebuilt OpenH264 binaries, not for builds compiled from source like this one. For personal, non-commercial use this is rarely a concern. For commercial distribution, check the rules that apply to you.
 
@@ -437,9 +521,10 @@ algfrac: order 4, coefficients integers |c| <= 32
 | `--coefs SET` | which coefficient sizes are allowed (with either sign, and 0): `ints` (1, 2, 3, …), `primes` (1, 2, 3, 5, 7, …), `fib` (1, 2, 3, 5, 8, …), `odd` (1, 3, 5, …), `triangular` (1, 3, 6, 10, …), `squares` (1, 4, 9, …), `cubes` (1, 8, 27, …) or `pow2` (1, 2, 4, 8, …) | `ints` |
 | `--nozero` | don't allow 0 as a coefficient, so every power appears | |
 | `--zeroroot` | allow `c0 = 0` (polynomials `x·q(x)`), so `X = 0` counts as a root | |
+| `--noorbs` | skip polynomials with a repeated root (no orbs; see `Coefs::no_orbs`) | |
 | `--legacy` | the conjugate quadratic variant (see above) | |
 | `--width W` | pixels along the real axis. The height follows the aspect ratio. | 512 |
-| `--colour pow\|log\|len\|hgt` | what to plot (see Colouring) | `log` |
+| `--colour pow\|log\|len\|hgt\|fft\|acf\|radon\|logpolar` | what to plot (see Colouring): the last four are transforms of the `pow` picture, and `--max`/`--min` then apply to the transform's values | `log` |
 | `--n N` | exponent for `pow` and for shading | 1 |
 | `--max P` (or `--clip P`) | brightness percentile mapped to full brightness | 99.5 |
 | `--min P` | brightness percentile mapped to black | 0 |
@@ -476,7 +561,7 @@ The `.algf` file holds the raw results, for analysis or custom colouring in othe
 u32 version (= 2)
 u32 width, u32 height, u32 order, i32 maxcoef, i32 reserved (always 1)
 u32 coefset (0 = ints, 1 = primes, 2 = fib, 3 = odd, 4 = triangular, 5 = squares, 6 = cubes, 7 = pow2)
-u32 flags (bit 0 = conjugate variant, bit 1 = 0 not allowed, bit 2 = c0 = 0 allowed)
+u32 flags (bit 0 = conjugate variant, bit 1 = 0 not allowed, bit 2 = c0 = 0 allowed, bit 3 = no orbs)
 f64 re_axis[width]                      left to right
 f64 im_axis[height]                     top row first
 f64 residual[height*width]              row-major, top row first
@@ -516,7 +601,7 @@ coeffs = np.frombuffer(b, "<i4", w * h * (order + 1), o).reshape(h, w, order + 1
 
 Before the lattice search was added, the order 4–8 rows took 2.3–6.7 s (3–6× longer). Time per pixel grows with the steps printed at start-up (and shown live in the GUI), but a lattice step costs more than a direct one, so compare steps only between similar settings. Views that cross or hug the real axis are slower, because the lattice search falls back to the direct search there.
 
-**Deep views** ([tiles](#deep-views-one-search-per-tile)). Order 3, a 1280 × 720 frame of width 10⁻⁷, 12-core PC:
+**Deep views** ([tiles](#tiles-one-search-per-tile)). Order 3, a 1280 × 720 frame of width 10⁻⁷, 12-core PC:
 
 | max coefficient 3000 | before | pixel by pixel now | tiles |
 |---|---|---|---|
@@ -529,11 +614,38 @@ Speed-up from tiles over pixel by pixel, on a 384 × 96 strip of a 1280-wide vie
 
 | view width | 10⁻² | 10⁻³ | 10⁻⁴ | 10⁻⁵ | 10⁻⁶ | 10⁻⁷ | 10⁻⁹ |
 |---|---|---|---|---|---|---|---|
-| max coefficient 155 | 1× (pixel by pixel) | 10× | 31× | 30× | 32× | 36× | 37× |
-| max coefficient 1000 | 1× (pixel by pixel) | 1× (pixel by pixel) | 16× | 54× | 96× | 102× | 91× |
-| max coefficient 3000 | 1× (pixel by pixel) | 1× (pixel by pixel) | 1× (pixel by pixel) | 21× | 122× | 154× | 150× |
+| max coefficient 155 | 3× | 20× | 29× | 33× | 34× | 30× | 30× |
+| max coefficient 1000 | 1× (pixel by pixel) | 1.5× | 27× | 68× | 85× | 84× | 83× |
+| max coefficient 3000 | 1× (pixel by pixel) | 1× (pixel by pixel) | 4× | 52× | 122× | 142× | 155× |
 
 Run it with `cargo test --release --lib bench_deep -- --ignored --nocapture` (set `ALGFRAC_DEEP_MAX` for another max coefficient).
+
+**Zooms with auto max coefficient** (root density 4, so the stars stay equally dense). These views are along two real zoom paths, timed on 384 × 96 strips and scaled to a 1080p frame (`bench_auto`). Before the tile size was chosen by measured cost, every one of them was searched pixel by pixel. The old chooser expected tiles narrower than 8 px at this density.
+
+| view | max coefficient | pixel by pixel | tiles (chosen side) | faster by |
+|---|---|---|---|---|
+| order 4 near −0.052 + 0.987i, half-height 0.2 | 7 | 2.1 s | 0.5 s (6) | 4× |
+| … half-height 2×10⁻² | 19 | 8.6 s | 0.6 s (12) | 15× |
+| … 2×10⁻³ | 47 | 42 s | 0.9 s (16) | 44× |
+| … 2×10⁻⁴ | 120 | 4.3 min | 2.0 s (24) | 133× |
+| … 2×10⁻⁵ | 296 | 25 min | 5.8 s (48) | 257× |
+| … 3×10⁻⁶ | 642 | 1.8 h | 20 s (48) | 334× |
+| order 3 near 0.260 + 0.966i, half-height 0.19 | 17 | 0.9 s | 0.2 s (6) | 4× |
+| … 10⁻³ | 237 | 4.9 s | 0.4 s (12) | 14× |
+| … 10⁻⁵ | 2327 | 44 s | 1.5 s (16) | 29× |
+| … 10⁻⁶ | 7377 | 2.8 min | 5.1 s (16) | 33× |
+| … 10⁻⁷ | 23 808 | 14 min | 20 s (24) | 42× |
+
+Order 3 at the density auto would choose, 720p (`bench_huge`):
+
+| max coefficient | width | 0.71 above the axis | 0.05 above the axis |
+|---|---|---|---|
+| 3000 | 1.4×10⁻⁵ | 0.3 s | 1.9 s |
+| 10 000 | 1.2×10⁻⁶ | 0.7 s | 2.8 s |
+| 35 000 | 10⁻⁷ | 1.3 s | 4.3 s |
+| 100 000 | 1.2×10⁻⁸ | 1.7 s | 7.3 s |
+
+Run them with `cargo test --release --lib bench_auto -- --ignored --nocapture` (and `bench_huge`).
 
 ## Accuracy
 
@@ -542,12 +654,14 @@ The results were checked pixel by pixel against an independent brute-force imple
 - the coefficients found were never more complex than brute force's, and at tied pixels (about 3% of the test pixels) they were simpler, because of the tie rule above.
 
 `cargo test --release --lib --bins` checks:
-- both searches (direct and lattice) against brute force on orders 2–6 with every kind of coefficient set, including `c0 = 0`;
-- that the tile search (`collect`) lists exactly the polynomials within its radius, against brute force, and that tiled renders match pixel-by-pixel renders at depths from 10⁻³ to 10⁻⁷, across the real axis and outside the unit circle;
+- both searches (direct and lattice) against brute force on orders 2–6 with every kind of coefficient set, including `c0 = 0`; the repeated-root test, and with orbs hidden all three ways of searching (pixel by pixel, lattice, tiles) against brute force over the polynomials without a repeated root;
+- that the tile search (`collect`) lists exactly the polynomials within its radius, against brute force, and that tiled renders (tiles of 3 to 24 px, overfull ones split, and the automatic choice) match pixel-by-pixel renders at depths from 10⁻³ to 10⁻⁷, at auto's star density, across and hugging the real axis and outside the unit circle;
+- that auto-density views with large max coefficients choose tiles and views near the real axis don't, and that renders are identical on 1 and 5 threads;
 - that the colour lookup tables give the colours the per-pixel pipeline would, to within one table step;
 - that the density model's root densities integrate to exactly `d` roots for each degree;
 - the root finder;
 - that the auto settings land near the target root density, and never decrease as you zoom in;
+- the lines of stars: a palindromic progression's locus stays on the unit circle; around a flower (a root of `12x² − 7x + 5`, order 4) the lines found mostly have steps that are multiples of its quadratic, at least 3× chance, with points on their loci; the unit circle is found from the stars alone (order 4); at auto's density lines follow their drifting stars and mostly come out whole; a path between two points of a line follows its locus exactly and survives the project file; following a line keeps every frame's centre on it at the right number of frames, finds a flower's field line through two waypoints, and keeps it through halving, deleting and reversing;
 - the zoom path, the max coefficient curve, the colour scales, `.mp4` and PNG-frame writing, short end-to-end videos with and without reuse, stopping before the first frame, and a video paused twice and resumed matching one made in one go (identical PNGs, an `.mp4` that decodes through the join), with its `.afpaused` record reading back (see [Zoom videos](#zoom-videos));
 - saved locations and groups, video projects and remembered settings reading back exactly, and files from the old programs (`tests/data/`) loading;
 - the number line's ticks (labels never touch, and sit on their values, at depths down to 10⁻¹²) and where it's drawn (on the axis, or along the nearest edge);

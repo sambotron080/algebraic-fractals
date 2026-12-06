@@ -35,12 +35,16 @@ impl View {
     }
 }
 
-/// A saved location: a view with a name. Only the view is kept: going to a location
-/// keeps the search settings and colouring you have.
+/// A saved location: a view with a name, and usually the render that was showing when
+/// it was saved (see saved.rs). Going to it opens that render at once, with the search
+/// settings and colouring it had; without one, going to it renders the view with the
+/// settings you have.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Location {
     pub name: String,
     pub view: View,
+    /// the id of its saved render
+    pub render: Option<String>,
 }
 
 /// Locations filed together, in order. A group is usually the waypoints of one zoom
@@ -86,10 +90,15 @@ fn one_line(s: &str) -> String {
 }
 
 impl Location {
-    /// Tab-separated: group, name, centre re, im, half-width.
+    /// Tab-separated: group, name, centre re, im, half-width, and the saved render's id
+    /// if there is one.
     pub fn to_line(&self, group: &str) -> String {
         let v = self.view;
-        format!("{}\t{}\t{}\t{}\t{}", one_line(group), one_line(&self.name), v.cr, v.ci, v.hw)
+        let mut s = format!("{}\t{}\t{}\t{}\t{}", one_line(group), one_line(&self.name), v.cr, v.ci, v.hw);
+        if let Some(id) = self.render.as_ref().filter(|id| crate::saved::valid_id(id)) {
+            s += &format!("\t{id}");
+        }
+        s
     }
 
     /// The group's name and the location, from a line written by `to_line`.
@@ -97,7 +106,8 @@ impl Location {
         let f: Vec<&str> = line.split('\t').collect();
         let num = |i: usize| f.get(i)?.trim().parse::<f64>().ok().filter(|x| x.is_finite());
         let view = View { cr: num(2)?, ci: num(3)?, hw: num(4)?.abs() };
-        (view.hw > 0.0).then(|| (f[0].to_string(), Location { name: f[1].to_string(), view }))
+        let render = f.get(5).map(|s| s.trim().to_string()).filter(|id| crate::saved::valid_id(id));
+        (view.hw > 0.0).then(|| (f[0].to_string(), Location { name: f[1].to_string(), view, render }))
     }
 }
 
@@ -125,7 +135,7 @@ pub fn groups_from_text(text: &str) -> Vec<Group> {
 }
 
 pub fn groups_to_text(groups: &[Group]) -> String {
-    let mut s = String::from("# Algebraic Fractals saved locations: group, name, re, im, half-width\n");
+    let mut s = String::from("# Algebraic Fractals saved locations: group, name, re, im, half-width, saved render\n");
     for g in groups {
         if g.locations.is_empty() {
             s += &one_line(&g.name);
@@ -163,7 +173,7 @@ pub fn load_groups() -> Vec<Group> {
 /// `OLD_PLACES_GROUP`, if there are any.
 pub fn old_places_group(text: &str) -> Option<Group> {
     let locations: Vec<Location> =
-        text.lines().filter(|l| !l.starts_with('#')).filter_map(OldPlace::from_line).map(|p| Location { name: p.name, view: p.view }).collect();
+        text.lines().filter(|l| !l.starts_with('#')).filter_map(OldPlace::from_line).map(|p| Location { name: p.name, view: p.view, render: None }).collect();
     (!locations.is_empty()).then(|| Group { name: OLD_PLACES_GROUP.into(), locations })
 }
 
@@ -173,7 +183,7 @@ pub const CONSTANTS_GROUP: &str = "Constants";
 /// e and π, on the real axis: transcendental, so no algebraic number is ever exactly
 /// there, however far you zoom (best with the number line on).
 pub fn constants() -> Vec<Location> {
-    let on_axis = |name: &str, x: f64| Location { name: name.into(), view: View { cr: x, ci: 0.0, hw: 0.1 } };
+    let on_axis = |name: &str, x: f64| Location { name: name.into(), view: View { cr: x, ci: 0.0, hw: 0.1 }, render: None };
     vec![on_axis("e", std::f64::consts::E), on_axis("pi", std::f64::consts::PI)]
 }
 
@@ -195,9 +205,12 @@ pub fn add_constants(groups: &mut Vec<Group>) {
     }
 }
 
+/// Writes locations.tsv, then deletes the saved renders no location refers to any more.
 pub fn store_groups(groups: &[Group]) -> std::io::Result<()> {
     std::fs::create_dir_all(settings_dir())?;
-    std::fs::write(locations_path(), groups_to_text(groups))
+    std::fs::write(locations_path(), groups_to_text(groups))?;
+    crate::saved::prune(groups.iter().flat_map(|g| &g.locations).filter_map(|l| l.render.as_deref()));
+    Ok(())
 }
 
 /// A line of the old programs' places.tsv, or a waypoint line of their saved video
@@ -231,6 +244,7 @@ impl OldPlace {
             max: int(7)?.clamp(1, MAX_COEF),
             zero: flag(8)?,
             zero_root: flag(15).unwrap_or(false), // added later; older files have no column 15
+            no_orbs: false,
         };
         let d = Style::default();
         let style = Style {
@@ -498,17 +512,17 @@ mod tests {
     #[test]
     fn location_lines() {
         let v = View { cr: -0.1, ci: 1.0 / 3.0, hw: 2.5e-9 };
-        let l = Location { name: "spiral\tarm".into(), view: v };
+        let l = Location { name: "spiral\tarm".into(), view: v, render: Some("1a2b".into()) };
         let back = Location::from_line(&l.to_line("deep\tzoom")).unwrap();
-        assert_eq!(back, ("deep zoom".to_string(), Location { name: "spiral arm".into(), view: v }));
+        assert_eq!(back, ("deep zoom".to_string(), Location { name: "spiral arm".into(), view: v, render: Some("1a2b".into()) }));
         assert_eq!(Location::from_line("g\tn\t0\t0\t0"), None);
         assert_eq!(Location::from_line("g\tn\t0\tx\t1"), None);
         // groups keep their order and their locations' order, and empty ones survive
         let at = |hw: f64| View { cr: 0.25, ci: -0.5, hw };
         let groups = vec![
-            Group { name: UNSORTED.into(), locations: vec![Location { name: "a".into(), view: at(1.0) }] },
+            Group { name: UNSORTED.into(), locations: vec![Location { name: "a".into(), view: at(1.0), render: None }] },
             Group { name: "empty".into(), locations: vec![] },
-            Group { name: "dive".into(), locations: vec![Location { name: "b".into(), view: at(0.1) }, Location { name: "c".into(), view: at(1e-12) }] },
+            Group { name: "dive".into(), locations: vec![Location { name: "b".into(), view: at(0.1), render: Some("ff0".into()) }, Location { name: "c".into(), view: at(1e-12), render: None }] },
         ];
         assert_eq!(groups_from_text(&groups_to_text(&groups)), groups);
         // a group's lines needn't be together
@@ -569,11 +583,11 @@ mod tests {
     fn old_place_lines() {
         let p = OldPlace::from_line("spiral\t1.9\t0.19\t0.16\t4\tints\t1\t32\t1").unwrap();
         assert_eq!((p.name.as_str(), p.view, p.order), ("spiral", View { cr: 1.9, ci: 0.19, hw: 0.16 }, 4));
-        assert_eq!(p.coefs, Coefs { set: CoefSet::Ints, max: 32, zero: true, zero_root: false });
+        assert_eq!(p.coefs, Coefs { set: CoefSet::Ints, max: 32, zero: true, zero_root: false, no_orbs: false });
         assert_eq!(p.style, Style::default());
         let line = "lace\t-0.5\t0.25\t0.001\t5\tpow2\t1\t64\t0\tlog\t2\t99\tinferno\t1\t0\t1\t5\t1.5\t2\t0.25\t0.1\t1.2\t0.8\t1\t0";
         let p = OldPlace::from_line(line).unwrap();
-        assert_eq!(p.coefs, Coefs { set: CoefSet::Powers2, max: 64, zero: false, zero_root: true });
+        assert_eq!(p.coefs, Coefs { set: CoefSet::Powers2, max: 64, zero: false, zero_root: true, no_orbs: false });
         let s = p.style;
         assert_eq!((s.by, s.n, s.high, s.cmap, s.invert, s.shade), (ColourBy::Log, 2.0, 99.0, Colormap::Inferno, true, false));
         assert_eq!((s.low, s.gamma, s.cycles, s.shift, s.brightness, s.contrast, s.saturation), (5.0, 1.5, 2.0, 0.25, 0.1, 1.2, 0.8));

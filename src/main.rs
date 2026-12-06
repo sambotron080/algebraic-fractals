@@ -114,6 +114,10 @@ impl App {
                     v.stop_render();
                 }
             }
+            ToVideo::AlongLine(path, hw) => {
+                let (p, msg) = app::line_project(s, &self.explorer, *path, hw);
+                self.open_video(p, msg);
+            }
         }
     }
 

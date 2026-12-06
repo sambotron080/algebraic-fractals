@@ -213,6 +213,7 @@ impl Explorer {
             ui.end_row();
         });
         ui.weak(format!("centre {}, half-width {:.4e}", fmt_complex(view.cr, view.ci), view.hw));
+        ui.weak("The render is saved with it, with its settings and colours, so it opens at once.");
         let group = self.new_group.clone().unwrap_or_else(|| self.save_group.clone());
         let name = match self.save_name.trim() {
             "" => fmt_complex(view.cr, view.ci),
@@ -337,6 +338,11 @@ impl Explorer {
                             _ => {
                                 let current = loc.view == here;
                                 let mut tip = view_info(&loc.view);
+                                tip += if loc.render.is_some() {
+                                    "\nOpens at once, with the render, settings and colours it was saved with"
+                                } else {
+                                    "\nRenders with the settings you have (no saved render)"
+                                };
                                 if li > 0 {
                                     let prev = &shared.groups[gi].locations[li - 1];
                                     let f = prev.view.hw / loc.view.hw;
@@ -344,15 +350,28 @@ impl Explorer {
                                 }
                                 let b = ui.add(egui::Button::new(&loc.name).selected(current).truncate()).on_hover_text(tip);
                                 if b.clicked() {
-                                    *action = Some(Action::Go(loc.view));
+                                    *action = Some(match &loc.render {
+                                        Some(id) => Action::GoSaved(loc.view, id.clone(), loc.name.clone()),
+                                        None => Action::Go(loc.view),
+                                    });
                                 }
+                                let mut set_here = false;
                                 b.context_menu(|ui| {
-                                    if ui.button("Set to this view").on_hover_text("Replace its centre and half-width with the view you're looking at").clicked() {
-                                        shared.groups[gi].locations[li].view = here;
+                                    if ui.button("Set to this view").on_hover_text("Replace its view, and its saved render, with what you're looking at").clicked() {
+                                        set_here = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Re-render when opened").on_hover_text("Forget its saved render: opening it renders the view with the settings you have then").clicked() {
+                                        shared.groups[gi].locations[li].render = None;
                                         changed = true;
                                         ui.close_menu();
                                     }
                                 });
+                                if set_here {
+                                    let render = self.keep_render();
+                                    (shared.groups[gi].locations[li].view, shared.groups[gi].locations[li].render) = (here, render);
+                                    changed = true;
+                                }
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -41,6 +41,18 @@ fn bad(msg: &str) -> io::Error {
 /// Writes `r`, searched with `order` and `coefs`, to `path`.
 pub fn write(path: impl AsRef<Path>, r: &Render, order: usize, coefs: &Coefs, legacy: bool) -> io::Result<()> {
     let mut f = BufWriter::new(File::create(path)?);
+    write_to(&mut f, r, order, coefs, legacy)?;
+    f.flush()
+}
+
+/// The file's bytes.
+pub fn to_bytes(r: &Render, order: usize, coefs: &Coefs, legacy: bool) -> Vec<u8> {
+    let mut b = Vec::with_capacity(HEADER_BYTES + 8 * (r.width + r.height + r.residual.len()) + 4 * r.coeffs.len());
+    write_to(&mut b, r, order, coefs, legacy).expect("writing to memory");
+    b
+}
+
+fn write_to(f: &mut impl Write, r: &Render, order: usize, coefs: &Coefs, legacy: bool) -> io::Result<()> {
     f.write_all(b"ALGF")?;
     for v in [
         2u32,
@@ -50,7 +62,7 @@ pub fn write(path: impl AsRef<Path>, r: &Render, order: usize, coefs: &Coefs, le
         coefs.max as u32,
         1,
         CoefSet::ALL.iter().position(|&c| c == coefs.set).unwrap() as u32,
-        legacy as u32 | (!coefs.zero as u32) << 1 | (coefs.zero_root as u32) << 2,
+        legacy as u32 | (!coefs.zero as u32) << 1 | (coefs.zero_root as u32) << 2 | (coefs.no_orbs as u32) << 3,
     ] {
         f.write_all(&v.to_le_bytes())?;
     }
@@ -60,7 +72,7 @@ pub fn write(path: impl AsRef<Path>, r: &Render, order: usize, coefs: &Coefs, le
     for v in &r.coeffs {
         f.write_all(&v.to_le_bytes())?;
     }
-    f.flush()
+    Ok(())
 }
 
 fn parse_header(b: &[u8]) -> io::Result<Header> {
@@ -73,7 +85,7 @@ fn parse_header(b: &[u8]) -> io::Result<Header> {
     }
     let set = *CoefSet::ALL.get(u(6) as usize).ok_or_else(|| bad("unknown coefficient set"))?;
     let flags = u(7);
-    let coefs = Coefs { set, max: u(4) as i32, zero: flags & 2 == 0, zero_root: flags & 4 != 0 };
+    let coefs = Coefs { set, max: u(4) as i32, zero: flags & 2 == 0, zero_root: flags & 4 != 0, no_orbs: flags & 8 != 0 };
     let h = Header { width: u(1) as usize, height: u(2) as usize, order: u(3) as usize, coefs, legacy: flags & 1 != 0 };
     if h.width == 0 || h.height == 0 || h.order == 0 || h.order > 16 || coefs.max < 1 {
         return Err(bad("damaged .algf header"));
@@ -92,7 +104,15 @@ pub fn read_header(path: impl AsRef<Path>) -> io::Result<Header> {
 pub fn read(path: impl AsRef<Path>) -> io::Result<(Header, Render)> {
     let file = File::open(path)?;
     let size = file.metadata()?.len();
-    let mut f = BufReader::new(file);
+    read_from(BufReader::new(file), size)
+}
+
+/// The render in a file's bytes, and what it was searched for.
+pub fn from_bytes(b: &[u8]) -> io::Result<(Header, Render)> {
+    read_from(b, b.len() as u64)
+}
+
+fn read_from(mut f: impl Read, size: u64) -> io::Result<(Header, Render)> {
     let mut b = [0u8; HEADER_BYTES];
     f.read_exact(&mut b)?;
     let h = parse_header(&b)?;
@@ -120,7 +140,7 @@ mod tests {
     /// A render reads back exactly, with its search settings.
     #[test]
     fn round_trip() {
-        let coefs = Coefs { set: CoefSet::Primes, max: 7, zero: false, zero_root: true };
+        let coefs = Coefs { set: CoefSet::Primes, max: 7, zero: false, zero_root: true, no_orbs: true };
         let plan = Plan::new(3, &coefs, false).unwrap();
         let r = render(&plan, &Region { re: (0.1, 0.5), im: (0.2, 0.45), width: 24 }, 2, &Default::default(), &Default::default()).unwrap();
         let path = std::env::temp_dir().join("algfrac_round_trip.algf");

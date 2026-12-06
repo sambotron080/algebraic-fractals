@@ -11,6 +11,7 @@ pub mod reuse;
 use crate::common::{View, MAX_COEF};
 use crate::colour::{colourise_with, Levels, Scale, Stats, Style};
 use crate::engine::{CoefSet, Region, Render};
+use crate::lines::LocusPath;
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, QpRange, RateControlMode, UsageType,
     VuiConfig,
@@ -41,12 +42,15 @@ pub struct ZoomPath {
     /// the segments where the max coefficient grows in proportion to the zoom, which
     /// keeps the dark flower around a quadratic number the same size (see keep_flower)
     pub flower: Vec<bool>,
+    /// the stretch of a line of stars each segment follows, if any (see crate::lines):
+    /// the centre moves along it
+    pub line: Vec<Option<LocusPath>>,
 }
 
 impl ZoomPath {
     pub fn new(stops: Vec<View>, rate: f64) -> ZoomPath {
         let n = stops.len().saturating_sub(1);
-        ZoomPath { stops, rate, pan: vec![DEFAULT_PAN; n], flower: vec![false; n] }
+        ZoomPath { stops, rate, pan: vec![DEFAULT_PAN; n], flower: vec![false; n], line: vec![None; n] }
     }
 
     pub fn pan_speed(&self, i: usize) -> f64 {
@@ -58,6 +62,25 @@ impl ZoomPath {
         self.flower.get(i).copied().unwrap_or(false)
     }
 
+    /// The line segment i follows, if any.
+    pub fn follows(&self, i: usize) -> Option<&LocusPath> {
+        self.line.get(i).and_then(|l| l.as_ref())
+    }
+
+    /// How far the centre moves along segment i: along its line, if it follows one.
+    fn distance(&self, i: usize) -> f64 {
+        let (a, b) = (self.stops[i], self.stops[i + 1]);
+        match self.follows(i) {
+            Some(l) => {
+                let (pa, pb) = (l.start(), l.end());
+                // plus the change in the stops' offsets from the path's ends
+                let off = ((b.cr - pb.0) - (a.cr - pa.0)).hypot((b.ci - pb.1) - (a.ci - pa.1));
+                l.length() + off
+            }
+            None => (b.cr - a.cr).hypot(b.ci - a.ci),
+        }
+    }
+
     /// Frames from stop i to stop i + 1 (at least 1): enough that neither the zoom
     /// (ln(h0/h1) in all) goes faster than `rate`, nor the pan faster than its speed.
     pub fn steps(&self, i: usize) -> usize {
@@ -67,7 +90,7 @@ impl ZoomPath {
         // that's |Δc| times the mean of 1/(2 hw) along the way, which (with the centre
         // tied to the half-width, see `view`) is ln(h0/h1) / (2 |h0 - h1|).
         let inv_hw = if zooms(a, b) { zoom / (a.hw - b.hw).abs() } else { 1.0 / a.hw };
-        let pan = (b.cr - a.cr).hypot(b.ci - a.ci) * inv_hw / 2.0;
+        let pan = self.distance(i) * inv_hw / 2.0;
         let n = (zoom / self.rate.ln()).max(pan / self.pan_speed(i));
         (n.ceil() as usize).max(1)
     }
@@ -95,17 +118,43 @@ impl ZoomPath {
         (0, 0.0) // a single stop
     }
 
+    /// The segment frame `k` is in, its half-width, and how far along the move its centre
+    /// is: 1 at the start, 0 at the end.
+    fn place(&self, k: usize) -> (usize, f64, f64) {
+        let (i, t) = self.locate(k);
+        let (s, e) = (self.stops[i], self.stops[i + 1]);
+        let hw = s.hw * (e.hw / s.hw).powf(t);
+        (i, hw, if zooms(s, e) { (hw - e.hw) / (s.hw - e.hw) } else { 1.0 - t })
+    }
+
+    /// The segment frame `k` is in, and what fraction of the way along it its centre is
+    /// (by distance: 0 at the start, 1 at the end).
+    pub fn along(&self, k: usize) -> (usize, f64) {
+        let (i, _, a) = self.place(k);
+        (i, 1.0 - a)
+    }
+
     /// The view shown in frame `k`.
     pub fn view(&self, k: usize) -> View {
         if self.stops.len() < 2 {
             return self.stops[0];
         }
-        let (i, t) = self.locate(k);
+        let (i, hw, a) = self.place(k);
         let (s, e) = (self.stops[i], self.stops[i + 1]);
-        let hw = s.hw * (e.hw / s.hw).powf(t);
-        // how far along the move the centre is: 1 at the start, 0 at the end
-        let a = if zooms(s, e) { (hw - e.hw) / (s.hw - e.hw) } else { 1.0 - t };
-        View { cr: e.cr + (s.cr - e.cr) * a, ci: e.ci + (s.ci - e.ci) * a, hw }
+        match self.follows(i) {
+            Some(_) if a >= 1.0 => View { cr: s.cr, ci: s.ci, hw },
+            Some(_) if a <= 0.0 => View { cr: e.cr, ci: e.ci, hw },
+            Some(l) => {
+                // along the path, plus a blend of the stops' offsets from its ends (none,
+                // unless a stop was moved afterwards), so the ends are exactly the stops
+                let (ps, pe) = (l.start(), l.end());
+                let (x, y) = l.point_at(1.0 - a);
+                let cr = x + (s.cr - ps.0) * a + (e.cr - pe.0) * (1.0 - a);
+                let ci = y + (s.ci - ps.1) * a + (e.ci - pe.1) * (1.0 - a);
+                View { cr, ci, hw }
+            }
+            None => View { cr: e.cr + (s.cr - e.cr) * a, ci: e.ci + (s.ci - e.ci) * a, hw },
+        }
     }
 
     /// The frame number of every stop, as f64 (for interpolating along the video).
@@ -649,6 +698,42 @@ mod tests {
         assert_eq!(back.frames(), n);
         let (a, b) = (back.view(5), p.view(n - 1 - 5));
         assert!((a.hw / b.hw - 1.0).abs() < 1e-12 && (a.cr - b.cr).abs() < 1e-12);
+    }
+
+    /// A segment following a line of stars keeps every frame's centre on it, takes as
+    /// many frames as its length needs, and still ends exactly at the stops. Here the
+    /// line is the unit circle (the roots of a palindromic progression).
+    #[test]
+    fn follows_a_line() {
+        use crate::lines::{LocusPath, Pencil};
+        let pencil = Pencil { p: vec![1, 1, 1, 1, 1], q: vec![1, 0, 0, 0, 1] };
+        let th = std::f64::consts::TAU / 5.0;
+        let path = LocusPath::new(pencil, 0.0, (th.cos(), th.sin()), 0.3).unwrap();
+        let on = |v: View| ((v.cr.hypot(v.ci)) - 1.0).abs();
+        let (s, e) = (path.start(), path.end());
+        let hw = 0.002;
+        let (a, b) = (View { cr: s.0, ci: s.1, hw }, View { cr: e.0, ci: e.1, hw });
+        let mut p = ZoomPath::new(vec![a, b], 1.01);
+        let straight = p.frames();
+        p.line[0] = Some(path.clone());
+        // at 1% of a frame height per frame, along the curve (longer than straight)
+        let want = (path.length() / (2.0 * hw) / DEFAULT_PAN).ceil() as usize + 1;
+        assert_eq!(p.frames(), want);
+        assert!(p.frames() > straight);
+        for k in 0..p.frames() {
+            assert!(on(p.view(k)) < 1e-12, "frame {k}");
+        }
+        assert_eq!((p.view(0).cr, p.view(p.frames() - 1).ci), (a.cr, b.ci));
+        // zooming while following, with a stop moved a little off afterwards
+        let e2 = View { cr: e.0, ci: e.1 + 1e-6, hw: 1e-5 };
+        let mut z = ZoomPath::new(vec![a, e2], 1.05);
+        z.line[0] = Some(path);
+        let n = z.frames();
+        for k in 0..n {
+            assert!(on(z.view(k)) <= 1e-6 + 1e-12, "frame {k}");
+        }
+        let end = z.view(n - 1);
+        assert_eq!((end.cr, end.ci), (e2.cr, e2.ci));
     }
 
     #[test]

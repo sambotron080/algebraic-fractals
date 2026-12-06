@@ -71,6 +71,7 @@ The keys work when no text box is being typed in.
 | **⏴ Back** | the previous view (the last 30 are remembered), rendered again |
 | **🏠 Home** | back to the home view: centred on i, half-width 0.75 |
 | **🌸 Snap to flowers** | when on, a click puts the zoom box on the centre of the largest flower near where you clicked (the simplest quadratic number within the box). The status bar names its polynomial. |
+| **📐 Lines** | when on, finds the lines of stars in the picture and draws them: up to 30, only where they have stars on them, brighter for stronger lines. Hovering on one says how many stars are on it. Right-click on one: **📐 Centre on the line here** moves the view onto it, and **🎬 Pan video along this line** starts a video that pans along it. See [Lines of stars](#lines-of-stars). |
 | **📏 Number line** | when on, a number line runs along the real axis, labelled at steps of 1, 2 or 5 times a power of ten that follow the zoom, so deep down the labels show more decimals. When the real axis is out of view, it runs dashed along the edge nearest it. Saved images include it. |
 | **➖ Zoom out** | zoom out by the zoom factor (at least ×2), keeping the centre |
 | **🔄 Refresh** | render the view again, e.g. after changing the resolution |
@@ -98,9 +99,10 @@ Each pixel shows how close it is to a root of *any* polynomial `c0 + c1·x + …
 | **Order** | strip | the highest power of `x`. Higher orders reveal many more algebraic numbers (denser, finer patterns) but are slower. |
 | **Max coefficient** | strip | the largest coefficient size, e.g. 12 allows −12 to 12. Larger values add more points. Up to 1 000 000, since the sparse sets need large values to have many members. |
 | **Root density** | strip | the target for **auto**, in algebraic numbers per 100 square pixels |
-| **Image** | strip | the image's shape and size: **square** (128 × 128 to 4096 × 4096), **widescreen 16:9** (640 × 360 to 3840 × 2160), or **fill the window**, which renders at the window's own size and renders again when you resize the window |
+| **Image** | strip | the image's shape and size: **square** (128 × 128 to 4096 × 4096), **widescreen 16:9** (640 × 360 to 3840 × 2160), **portrait phone** (a phone's screen held upright, for wallpapers: 720 × 1280 and 1080 × 1920 at 9:16, and the screens of common Android phones and iPhones, up to 1440 × 3200), or **fill the window**, which renders at the window's own size and renders again when you resize the window |
 | **Coefficients** | Polynomials popup | which sizes are allowed, each with either sign, and 0: **integers**, or the sparser **1 and primes**, **Fibonacci numbers**, **odd numbers**, **triangular numbers**, **squares**, **cubes** and **powers of 2**. Each gives its own patterns. Hover over a set to see its first members. |
 | **0 can be a root** | Polynomials popup | count 0 as an algebraic number (the root of the polynomial `x`), so it lights up. Untick it and 0 sits in a dark hole. Polynomials with a spare factor of x, like `x³ − 2x`, are never shown: the simpler `x² − 2` is. |
+| **Hide orbs** | Polynomials popup | skip polynomials with a repeated root, such as `(x² + 1)²`. Near its root such a polynomial is tiny over a wide area, so once the max coefficient allows it, it covers the stars around a simple number with a smooth glow, an *orb* (like the one at i at order 4). Hiding orbs shows the stars and lines of stars there instead; it adds no new algebraic numbers either way. Off by default. Shallow views can take about a quarter longer; deep ones no longer. |
 
 Changing the order, the max coefficient or a Polynomials setting re-renders the view by itself, once you stop changing it for a moment. Changing the **resolution** doesn't: explore at a low resolution, then raise it and press **Refresh** (or zoom in) when you've found something.
 
@@ -125,7 +127,18 @@ Some densities to try: 4 gives a fine, even star field. Around 0.1–0.5 gives s
 | order 8, max 4 | ~4 000 | about 1½ s |
 | order 8, max 10 | ~100 000 | ½ min away from the real axis, 2 min across it |
 
-**Deep zooms are much faster than the step count suggests.** Once neighbouring pixels share their nearest algebraic numbers, one search serves a whole tile of pixels, with exactly the same picture. At order 3 with max coefficient 3000, a 1280 × 720 view 10⁻⁷ wide takes about 0.03 s instead of 18 s. Views that cross or hug the real axis (the horizontal line through 0) are slower, and don't get tiles. Views centred exactly on it are twice as fast, because the picture is mirror-symmetric.
+**Zoomed-in views are much faster than the step count suggests.**
+- **How:** neighbouring pixels share most of their candidate polynomials, so one search serves a whole tile of pixels, with exactly the same picture. The program measures what that saves for each view and uses tiles when they're faster, which is almost always once you've zoomed in. The deeper you go and the bigger the max coefficient, the more it saves.
+- **Examples with auto max coefficient**, 1080p:
+
+  | view | pixel by pixel | with tiles |
+  |---|---|---|
+  | order 4, half-height 2×10⁻⁴ (max coefficient 120) | 4 minutes | 2 s |
+  | order 4, half-height 3×10⁻⁶ (max coefficient 642) | 1¾ hours | 20 s |
+  | order 3, half-height 10⁻⁷ (max coefficient 23 808) | 14 minutes | 20 s |
+
+- **Fixed max coefficient:** at order 3 with max coefficient 3000, a 1280 × 720 view 10⁻⁷ wide takes about 0.03 s.
+- **The real axis** (the horizontal line through 0): views that cross or hug it are slower, and are searched pixel by pixel there. Views centred exactly on it are twice as fast, because the picture is mirror-symmetric.
 
 ---
 
@@ -139,6 +152,19 @@ Some densities to try: 4 gives a fine, even star field. Around 0.1–0.5 gives s
 | **−log(residual)** | a gentler scale showing the most structure, including faint background texture |
 | **length (sum \|ci\|)** | colour by how *complicated* the closest polynomial is: the sum of its coefficients' sizes |
 | **height (max \|ci\|)** | the same, using the largest coefficient |
+
+### Transforms
+
+The last four choices show a **transform** of the picture instead of the picture itself. Each is taken of the `1 / residual^n` picture, shaped by **n** and **Smooth stars**, and then coloured with the colormap as usual. **min %** and **max %** set the transform's own black and full brightness. The number line isn't drawn on a transform, because it isn't a map of the plane.
+
+| transform | what you see |
+|---|---|
+| **Fourier spectrum** | which directions and spacings of stripes make up the picture (the log of the size of its 2D Fourier transform). The centre is the coarsest detail and the edges the finest. Two bright stars make a pattern of fringes, like light through two slits. A row of evenly spaced points makes a row of bright spots at right angles to it. The fainter half is black: it's just the dark spots of the speckle. |
+| **autocorrelation** | the picture laid over itself, shifted by every offset; the centre is no shift. It's bright where the shifted picture lines up with the original, so spacings that keep turning up between points show as bright spots. |
+| **Radon (lines)** | the total brightness along every straight line through the picture: the direction across (half a turn, from the real axis) and the distance from the centre down. Each point becomes a sine wave, and the waves of points that lie on one straight line all cross at a single spot. |
+| **log-polar** | the picture unrolled around the centre of the view: the angle across (a full turn from the positive real direction, anticlockwise) and the log of the distance down (furthest at the top). Circles around the centre become horizontal lines and rays from it become vertical lines. Zooming in moves everything up. |
+
+Transforms work in videos too, where each finished frame is transformed. Fourier spectra and autocorrelations change quickly as a video zooms in, because the details they're made of rush outwards. A transform takes about ⅓–1 s for a 1080p picture. In the explorer it's kept, so changing only the colours afterwards is instant.
 
 **What and which colours:**
 - **Colormap**: classic (bone, gray, hot, copper, pink, spring, summer, autumn, winter, cool, jet, parula), modern scientific (inferno, magma, plasma, viridis, turbo), and rainbow/psychedelic (hsv, sinebow, neon, acid, candy, cosmic). The strip under it shows the colours in use: left the darkest pixels, right the brightest.
@@ -167,14 +193,14 @@ n, max %, min % and Smooth stars act on the residual, so with length/height colo
 
 ## Locations and groups
 
-A **location** is a saved view: a name, a centre and a half-width. Nothing else is kept, so going to a location shows it with the settings and colours you have then. Locations are filed in **groups**. A group is usually the start, waypoints and finish of one zoom video, in order.
+A **location** is a saved view: a name, a centre and a half-width, and the render you were looking at when you saved it, with everything it was made with: the order, coefficients, image shape and size, colours and number line. Going back to it opens that render **at once**, with those settings, instead of searching again (a moment for big images, and the status bar says when it's opened). Locations are filed in **groups**. A group is usually the start, waypoints and finish of one zoom video, in order.
 
-**Saving.** Press **⭐ Save location** (or Ctrl+L). Type a name (leave it empty to use the centre), choose a group, or **New group...** to start one, and press **Save** (or Enter). It goes at the end of the group. Saving with a name that's already in the group replaces that location's view (the button says **Replace**). New locations go into the group you used last; at first that's **Unsorted**.
+**Saving.** Press **⭐ Save location** (or Ctrl+L). Type a name (leave it empty to use the centre), choose a group, or **New group...** to start one, and press **Save** (or Enter). It goes at the end of the group. Saving with a name that's already in the group replaces that location's view and render (the button says **Replace**). New locations go into the group you used last; at first that's **Unsorted**.
 
 **The Locations popup** lists every group:
 - Click a location's name to go there. The location you're looking at is highlighted. Hover over a name to see its centre, its half-width, and how much deeper it is than the one before it in the group.
 - **⏶ ⏷** move a location up and down its group; **☰** (drag it) moves it anywhere, including onto another group's name. **Move** sends it to another group.
-- **✏** renames it, **✖** deletes it (it asks first). Right-click a name for **Set to this view**, which gives the location the view you're looking at.
+- **✏** renames it, **✖** deletes it (it asks first). Right-click a name for **Set to this view**, which gives the location the view and render you're looking at, or **Re-render when opened**, which forgets its saved render so that it renders with the settings you have then. Locations saved before this version have no render, and work that way too, until you use **Set to this view** on them.
 - On a group's line: **🎬 Make video** opens the video window with the group's locations as the start, waypoints and finish. **⚙** has **Rename**, **Sort by depth** (widest first, so the video zooms in), **Reverse order** and **Delete group...**. Click the triangle to fold a group away.
 - **➕ New group** adds an empty group.
 
@@ -238,7 +264,7 @@ It's a window of its own: put it beside the main window or on a second screen. C
 
 ### Path tab
 
-The table has a row per waypoint: its number (1 is the **Start**, the last the **Finish**), a name you can change, its **centre** and **half-width** (type into them; a red outline means the text can't be read), the **pan speed** and **keep flower size** setting for the way to the next waypoint, and how many frames that takes. **⏶ ⏷** reorder the waypoints, **✖** deletes one (there are always at least two).
+The table has a row per waypoint: its number (1 is the **Start**, the last the **Finish**), a name you can change, its **centre** and **half-width** (type into them; a red outline means the text can't be read), the **pan speed**, **keep flower size** and **follow line** settings for the way to the next waypoint, and how many frames that takes. **⏶ ⏷** reorder the waypoints, **✖** deletes one (there are always at least two).
 
 The half-width is half the frame's *height*, the same as the explorer's half-width; widescreen frames show more at the sides.
 
@@ -273,6 +299,17 @@ Each flower is centred on a quadratic number β, and its dark middle is about co
 
 The flower keeps its exact size and shape, but the stars around it get about **4 times denser each time the zoom doubles**. Keep the zoom modest (up to 10–30 times) and start from a sparse view. With reuse, use **fine** coefficient steps for the steadiest flower.
 
+#### Following a line of stars
+
+A pan normally moves in a straight line, but the [lines of stars](#lines-of-stars) curve, and over a long pan a straight path drifts off them. **Follow line** makes the pan follow one exactly, passing over the stars on it.
+
+1. **Put the start waypoint on the line.** In the explorer, turn on **📐 Lines**, right-click on the line, choose **📐 Centre on the line here**, and use **Set to the explorer's view** (or **➕ Add the explorer's view**).
+2. **Put the next waypoint near the same line**, further along: within a tenth of a frame height of it.
+3. **Tick follow line** on the first waypoint's row. It renders the first waypoint's frame (a square one frame height across, at its max coefficient), finds the lines of stars there, and follows the one nearest both waypoints from the first until it reaches the second. Then it moves both waypoints exactly onto it. This takes about as long as rendering one frame; the status line says when it's done, or why no line was found.
+4. The pan then goes **along the line**, at the pan speed you set (measured along the curve). Zooming in or out on the way works as usual.
+
+**Insert halfway** splits a followed line between the two halves, and deleting the waypoint between two halves of the same line joins them again. If you move a waypoint more than a frame height off its line afterwards, a note under the table says so: tick follow line off and on again to find the line again.
+
 ### Colour tab
 
 **One colouring for the whole video**: the same controls as the main window's [Colours](#colours), with an **example frame** of the video beside them, recoloured as you change them. Its slider picks any frame (it's the same frame as the Path tab's Look at a frame). **Copy the explorer's colours** and **Use these colours in the explorer** move colours between the two windows. **📏 Number line** draws the number line on every frame, as in the explorer, with labels that follow the zoom. A new video starts with it on if it's on in the explorer.
@@ -290,7 +327,7 @@ The strip measures a fixed scale from its own thumbnails, so its brightness is a
 
 | setting | meaning |
 |---|---|
-| **Order**, **Coefficients**, **0 can be a root** | as in the main window, for the whole video |
+| **Order**, **Coefficients**, **0 can be a root**, **Hide orbs** | as in the main window, for the whole video |
 | **Root density** | per 100 square pixels of the video, the density auto aims for at the waypoints. Auto picks whatever max coefficient that needs, however slow, so check the render time before you start. |
 | **Copy the explorer's settings** | the main window's order, coefficients and root density |
 
@@ -314,8 +351,8 @@ Between waypoints, every frame takes its max coefficient from a smooth curve thr
 | control | meaning |
 |---|---|
 | **File format** | **MP4 video** (H.264, plays everywhere), **PNG frames** (a folder of numbered, lossless images, for editing in other software), or both |
-| **Shape** | 16:9 (widescreen) or square |
-| **Resolution** | from 640 × 360 up to 3840 × 2160 (4K). Render time grows with the number of pixels. |
+| **Shape** | 16:9 (widescreen), square, or 9:16 (portrait, for phones) |
+| **Resolution** | from 640 × 360 up to 3840 × 2160 (4K), or 360 × 640 up to 2160 × 3840 in portrait. Render time grows with the number of pixels. |
 | **Smoothing** | renders each frame at 2 × 2 or 3 × 3 times the pixels and averages them down, so tiny stars glide instead of flickering. 4 or 9 times as long. With reuse, frames are already averaged down, so it matters less. |
 | **Frame rate** | 24 to 60 frames per second |
 | **Quality** | how faithfully the MP4 keeps the fine detail (below). **high** is the default. |
@@ -354,7 +391,10 @@ When it's done, the Output tab has **Show in folder** and **▶ Play**. Closing 
 | 1280 × 720, whole view to half-width 0.02 at 1.02 per frame (max coefficient 6 → 43) | 234 (7.8 s at 30 fps) | 1 minute |
 | the same view range, with 2 × 2 smoothing | 234 | about 3½ minutes |
 
-Deep frames get much cheaper per pixel (see [Render times](#which-polynomials-order-max-coefficient-and-root-density) in the explorer), so very deep zooms with large max coefficients are practical, as long as they stay away from the real axis (about 2 minutes per 720p frame at max coefficient 3000 there).
+These were measured before tiles were used at auto's star density, so they're now faster. Deep frames get much cheaper per pixel (see [Render times](#which-polynomials-order-max-coefficient-and-root-density) in the explorer). So long auto zooms are practical:
+- **Order 4** to max coefficients in the hundreds: about 20 s per 1080p frame at max coefficient 642, instead of nearly 2 hours.
+- **Order 3** to tens of thousands.
+- **The real axis:** stay away from it. A frame there takes about 2 minutes at 720p and max coefficient 3000.
 
 ### Projects: saving and rendering later
 
@@ -391,8 +431,27 @@ Each star is an algebraic number, and the patterns come from how these numbers r
 - **Flowers and spirals.** Near a quadratic number β, the stars are approximately β − λ/μ, where λ and μ lie on a grid of points (a lattice). Dividing by μ turns the grid's straight rows into circles through β: these are the petals. Rotated and scaled copies of the flower can line up into spirals. Every quadratic number has a different lattice, so every flower is different.
 - **Why order 3 is special.** At order 2, every complex star has a rational real part, so they sit stiffly on vertical lines. Order 3 is the first order where they're free, but there are few enough cubics that they still gather into flowers around the quadratic numbers. At higher orders, the far greater number of polynomials blurs this into a finer, more even texture, concentrated near the unit circle.
 - **Repeating, but never identical.** Transformations like z → 1/z and z → z + 1 turn polynomials into other polynomials of the same order, but with bigger coefficients. So a motif reappears elsewhere distorted and thinner. Only flipping (top/bottom, left/right) and z → 1/z (inside/outside the unit circle) are exact symmetries.
+- **Lines of stars.** See [below](#lines-of-stars).
 - **Star size.** Each star's glow is roughly proportional to 1/|p′(α)|. Polynomials that cross zero gently give large soft stars, and steep ones give pinpricks.
 - **Are they really fractals?** Not strictly. One image uses finitely many polynomials, so zoom in far enough without raising the max coefficient and the detail runs out. But raise it as you zoom, and the same kinds of pattern keep reappearing at smaller and smaller scales. The approximate symmetries above also pack shrunken copies of each region towards the real axis. So the images behave like fractals, which is what the name means.
+
+### Lines of stars
+
+Amid the texture, stars often line up along curves: around a flower they curve out of it like the field lines of a magnet, and at higher orders the unit circle is one. **📐 Lines** finds them in the picture and draws them.
+
+**Strings of beads.** Take a polynomial p and a small one q, and the sequence p, p + q, p + 2q, p + 3q, ... Each has a root, a star, and as you go along the sequence the root moves a little each time, along a smooth curve: the curve where p(z)/q(z) is a real number. So the stars of such a sequence are beads on a curve. When q has small coefficients, many members fit within the max coefficient, and other sequences put their stars on nearly the same curve, so the beads show as a line.
+
+**The magnetic-field pattern around a flower.** Near a flower's centre β (a root of a quadratic f), the stars are about β − λ/μ, where μ moves on a grid as the polynomial changes (see [What you're looking at](#what-youre-looking-at)). A row of that grid is a string of beads whose step q is f times a small polynomial, and turning the row inside out (dividing by it) bends it into a circle through β. All the rows of one direction give circles that all touch at β, each smaller than the last: the field lines of a magnet with β at its middle. The flower's dark middle hides where they meet. The densest rows give the brightest lines. For example, around (7 + i√191)/24, a root of 12x² − 7x + 5, at order 4, the strongest lines all have steps that are 12x² − 7x + 5 times a small polynomial.
+
+**The unit circle.** Palindromic polynomials, like `x⁶ + 2x⁵ − x⁴ + 3x³ − x² + 2x + 1`, read the same backwards. When p and q both do, p(z)/q(z) is real all round the unit circle, so their beads lie exactly on it. At high orders there are so many palindromic polynomials that the circle stands out as a bright line, many times denser than its surroundings.
+
+**What's drawn.** Up to 30 lines, each only where it has stars on it, and only if it has at least 3 times as many stars on it as would lie that close by chance (judged from the stars just beside it). Brighter lines are the stronger ones. A strand's stars drift slowly off any one exact curve, so each line shifts sideways (by up to 4 pixels) to stay on its stars, and bridges gaps of a few times its usual spacing. Finding them takes about a second for a large image, in the background ("finding the lines of stars…" shows meanwhile). Hovering on a line says how many stars are on it and its step q.
+
+**Why a line can vanish as you zoom in.** Near a flower, zooming in raises auto's max coefficient, and once it reaches the height of the square of the flower's quadratic (169 for 12x² − 7x + 5, which squared is 144x⁴ − 168x³ + 169x² − 70x + 25), that square takes over a wide area around the flower as a smooth glow, an *orb*, with no stars in it. The lines there vanish with the stars. Tick **Hide orbs** (Polynomials popup) to keep them: polynomials with a repeated root are then skipped, and the stars underneath show.
+
+**A pan video along a line.** Right-click on a line (with 📐 Lines on) and choose **🎬 Pan video along this line**, with an arrow for each way it heads on screen. That starts a new video project of two waypoints, the view's size, 3 frame heights apart along the line, with **follow line** on, so the pan follows the line exactly. Change the zoom, pan speed and so on in the video window as usual.
+
+**Following one in a video.** A video can pan exactly along one ([Following a line of stars](#following-a-line-of-stars)).
 
 The [README](../README.md#why-the-patterns-look-the-way-they-do) explains more, with references. For a readable introduction, see John Baez's essay *The Beauty of Roots*, and the paper *Algebraic Number Starscapes* by Harriss, Stange and Trettel.
 
@@ -442,5 +501,5 @@ The [README](../README.md#why-the-patterns-look-the-way-they-do) explains more, 
 ## Files and folders
 
 - **Images** go to `Pictures\Algebraic Fractals` (on a Mac `~/Pictures/Algebraic Fractals`) and **videos** to `Videos\Algebraic Fractals` (`~/Movies/Algebraic Fractals`), unless you choose other folders in ☰ → **Folders...**. Each video project keeps its own folder.
-- **Your locations, video projects and settings** live in `%APPDATA%\AlgebraicFractals\` on Windows (`~/Library/Application Support/AlgebraicFractals/` on a Mac): `locations.tsv`, `projects\*.afvideo` and `settings.tsv`. They're plain text, so you can back them up or copy them to another computer. ☰ → **Reset all settings** puts the settings back to their defaults without touching locations or projects.
+- **Your locations, video projects and settings** live in `%APPDATA%\AlgebraicFractals\` on Windows (`~/Library/Application Support/AlgebraicFractals/` on a Mac): `locations.tsv`, `projects\*.afvideo` and `settings.tsv`, which are plain text, plus the locations' saved renders in `renders\`. Those are a few MB each, and about 26 MB for a 1080 × 2400 phone image. A render is deleted when its location is. To back everything up, or move it to another computer, copy the whole folder. ☰ → **Reset all settings** puts the settings back to their defaults without touching locations or projects.
 - **The command line**, `algfrac.exe`, renders single images (and the raw data, as `.algf`) for scripts or very large renders: run `algfrac.exe --help`. It also renders video projects (above). [DEVELOPER.md](DEVELOPER.md) describes it, the search, and how to build the program.

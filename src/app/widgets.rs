@@ -28,6 +28,15 @@ pub fn coef_set_rows(ui: &mut egui::Ui, c: &mut Coefs, salt: &str) {
     ui.checkbox(&mut c.zero_root, "0 can be a root")
         .on_hover_text("Allow c0 = 0, i.e. polynomials x*q(x), so that X = 0 is a root.\nUntick so that c0 is never 0.");
     ui.end_row();
+    ui.label("");
+    ui.checkbox(&mut c.no_orbs, "Hide orbs")
+        .on_hover_text(
+            "Skip polynomials with a repeated root, such as the square of a flower's quadratic.\n\
+             Near its root such a polynomial is tiny over a wide area, so once the max coefficient\n\
+             allows it, it outshines every star there as a smooth glow (an orb). Hiding orbs keeps\n\
+             the stars and lines of stars there in view. It adds no new algebraic numbers either way.",
+        );
+    ui.end_row();
 }
 
 /// A max coefficient box: dragging changes large values proportionally faster.
@@ -41,12 +50,17 @@ pub fn max_coef_box(ui: &mut egui::Ui, enabled: bool, m: &mut i32) -> egui::Resp
 pub fn colour_controls(ui: &mut egui::Ui, style: &mut Style, ramp: &mut Option<(Style, TextureHandle)>, salt: &str) {
     let by_poly = matches!(style.by, ColourBy::Length | ColourBy::Height);
     let uses_res = !by_poly || style.shade;
+    let transform = style.by.transform().is_some();
     egui::CollapsingHeader::new("What and which colours").id_salt(("what", salt)).default_open(true).show(ui, |ui| {
         egui::Grid::new(("display", salt)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             ui.label("Colour by");
-            egui::ComboBox::from_id_salt(("by", salt)).selected_text(style.by.name()).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt(("by", salt)).selected_text(style.by.name()).width(170.0).show_ui(ui, |ui| {
                 for b in ColourBy::ALL {
-                    ui.selectable_value(&mut style.by, b, b.name());
+                    if b == ColourBy::Spectrum {
+                        ui.separator();
+                        ui.weak("Transforms of the 1/residual^n picture");
+                    }
+                    ui.selectable_value(&mut style.by, b, b.name()).on_hover_text(b.tip());
                 }
             });
             ui.end_row();
@@ -59,6 +73,9 @@ pub fn colour_controls(ui: &mut egui::Ui, style: &mut Style, ramp: &mut Option<(
             ui.end_row();
         });
         ramp_strip(ui, style, ramp, salt);
+        if transform {
+            ui.weak("Shows a transform of the picture instead of the picture: n and smooth stars\nshape the picture, and min % and max % the transform's own brightness.");
+        }
         ui.checkbox(&mut style.invert, "Invert colormap");
         ui.add_enabled(by_poly, egui::Checkbox::new(&mut style.shade, "Shade by 1/res^n"))
             .on_hover_text("Darken the length/height colours away from the algebraic numbers");
@@ -69,10 +86,19 @@ pub fn colour_controls(ui: &mut egui::Ui, style: &mut Style, ramp: &mut Option<(
         let s = &mut *style;
         ui.add_enabled(uses_res, egui::Slider::new(&mut s.n, 0.05..=5.0).logarithmic(true).text("n  (1/res^n)"))
             .on_hover_text("Larger n makes the points near algebraic numbers sharper");
-        ui.add_enabled(uses_res, egui::Slider::new(&mut s.high, 90.0..=100.0).text("max %"))
-            .on_hover_text("Brightness percentile that becomes full brightness: 99.5 saturates the brightest 0.5% of pixels.\nLower = brighter image");
-        ui.add_enabled(uses_res, egui::Slider::new(&mut s.low, 0.0..=100.0).text("min %"))
-            .on_hover_text("Brightness percentile that becomes black: 50 makes the darker half of the pixels black.\nRaise it to hide the background haze");
+        let (max_tip, min_tip) = if transform {
+            (
+                "Percentile of the transform's values that becomes full brightness: 99.5 saturates the brightest 0.5% of pixels.\nLower = brighter image",
+                "Percentile of the transform's values that becomes black: 50 makes the darker half of the pixels black.\nRaise it to hide the faint background",
+            )
+        } else {
+            (
+                "Brightness percentile that becomes full brightness: 99.5 saturates the brightest 0.5% of pixels.\nLower = brighter image",
+                "Brightness percentile that becomes black: 50 makes the darker half of the pixels black.\nRaise it to hide the background haze",
+            )
+        };
+        ui.add_enabled(uses_res, egui::Slider::new(&mut s.high, 90.0..=100.0).text("max %")).on_hover_text(max_tip);
+        ui.add_enabled(uses_res, egui::Slider::new(&mut s.low, 0.0..=100.0).text("min %")).on_hover_text(min_tip);
         if s.low > s.high - 0.1 {
             s.low = (s.high - 0.1).max(0.0);
         }

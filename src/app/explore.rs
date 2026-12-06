@@ -6,6 +6,7 @@ use super::Shared;
 use algfrac::colour::{colourise, colourise_into, ColourBy, Stats, Style};
 use algfrac::common::*;
 use algfrac::engine::{render_axes, Coefs, Plan, Region, Render};
+use algfrac::lines::{find_lines, poly_text, stars_of, FoundLine};
 use algfrac::numberline;
 use algfrac::png::write_png_compressed;
 use eframe::egui::{self, pos2, vec2, Color32, ColorImage, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions};
@@ -18,6 +19,18 @@ use std::time::{Duration, Instant};
 pub const RESOLUTIONS: [usize; 9] = [128, 256, 384, 512, 768, 1024, 1536, 2048, 4096];
 /// Widescreen (16:9) image heights.
 pub const WIDE_HEIGHTS: [usize; 6] = [360, 540, 720, 1080, 1440, 2160];
+/// Portrait phone screens: width, height, and which phones have them.
+pub const PORTRAIT: [(usize, usize, &str); 9] = [
+    (720, 1280, "9:16, HD"),
+    (1080, 1920, "9:16, full HD"),
+    (1080, 2340, "19.5:9, many Android phones"),
+    (1080, 2400, "20:9, many Android phones"),
+    (1170, 2532, "iPhone 12, 13, 14"),
+    (1179, 2556, "iPhone 15, 16"),
+    (1290, 2796, "iPhone Plus and Pro Max"),
+    (1440, 3120, "19.5:9, QHD+ Android phones"),
+    (1440, 3200, "20:9, QHD+ Android phones"),
+];
 const HISTORY_LEN: usize = 30;
 
 /// The image's shape.
@@ -26,17 +39,20 @@ pub enum ImageShape {
     Square,
     /// 16:9
     Wide,
+    /// a phone's screen, upright (`PORTRAIT`)
+    Portrait,
     /// whatever fits the window, at its own pixels
     Fill,
 }
 
 impl ImageShape {
-    const ALL: [ImageShape; 3] = [ImageShape::Square, ImageShape::Wide, ImageShape::Fill];
+    const ALL: [ImageShape; 4] = [ImageShape::Square, ImageShape::Wide, ImageShape::Portrait, ImageShape::Fill];
 
     fn name(self) -> &'static str {
         match self {
             ImageShape::Square => "square",
             ImageShape::Wide => "widescreen 16:9",
+            ImageShape::Portrait => "portrait phone",
             ImageShape::Fill => "fill the window",
         }
     }
@@ -45,6 +61,7 @@ impl ImageShape {
         match self {
             ImageShape::Square => "square",
             ImageShape::Wide => "wide",
+            ImageShape::Portrait => "portrait",
             ImageShape::Fill => "fill",
         }
     }
@@ -78,6 +95,13 @@ impl Search {
     }
 }
 
+/// The phone screen size written "WxH", if it's one of `PORTRAIT`.
+fn portrait_size(t: &str) -> Option<(usize, usize)> {
+    let (w, h) = t.split_once('x')?;
+    let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    PORTRAIT.iter().any(|p| (p.0, p.1) == size).then_some(size)
+}
+
 /// The region a `w` x `h` image of `view` shows: `hw` is half its height, as in a video
 /// (for a square image, also half its width).
 pub fn image_region(view: View, w: usize, h: usize) -> Region {
@@ -91,6 +115,22 @@ pub fn auto_search(p: &mut algfrac::density::Predictor, s: Search, view: View, t
     let region = image_region(view, s.width, s.height);
     let (order, coefs, note) = choose_auto(p, s.order, s.coefs, &region, target, auto_order, f64::INFINITY);
     (Search { order, coefs, ..s }, note)
+}
+
+/// The lines of stars drawn (📐 Lines): at most LINE_LIMIT of those found in the image.
+const LINE_LIMIT: usize = 30;
+/// How far a new pan video along a line goes, in frame heights.
+const PAN_ALONG: f64 = 3.0;
+
+/// The lines of stars in a render (see algfrac::lines), strongest first.
+pub fn lines_in(r: &Render) -> Vec<FoundLine> {
+    let (w, h) = (r.width, r.height);
+    if w < 2 || h < 2 {
+        return Vec::new();
+    }
+    let px = (r.re_axis[w - 1] - r.re_axis[0]) / (w - 1) as f64;
+    let view = (r.re_axis[0], r.re_axis[w - 1], r.im_axis[h - 1], r.im_axis[0]);
+    find_lines(&stars_of(r), view, px, 0.75, 3.0, 12, LINE_LIMIT)
 }
 
 /// The simplest quadratic number within `r` of (x, y), the centre of the largest flower
@@ -108,9 +148,13 @@ pub struct Shown {
     pub stats: Stats,
     pub view: View,
     pub search: Search,
+    /// a saved render: shown at its own size, even if the window's changed (with Fill)
+    pub saved: bool,
+    /// a number of its own, different for every render shown
+    pub id: u64,
 }
 
-/// A render running on a background thread.
+/// A render running on a background thread, or a saved one being read.
 struct Job {
     search: Search,
     view: View,
@@ -118,7 +162,16 @@ struct Job {
     rows: Arc<AtomicUsize>,
     height: usize,
     started: Instant,
-    rx: mpsc::Receiver<Result<Render, String>>,
+    /// the render, with a saved render's settings
+    rx: mpsc::Receiver<Result<(Render, Option<SavedInfo>), String>>,
+    /// the saved location being opened (its name)
+    opening: Option<String>,
+}
+
+/// What a saved render was searched for, and the settings saved with it.
+struct SavedInfo {
+    header: algfrac::algf::Header,
+    settings: algfrac::settings::Settings,
 }
 
 /// The toolbar's popups.
@@ -159,6 +212,8 @@ pub enum Action {
     /// render the view typed into the centre / half-width boxes
     GoTo,
     Go(View),
+    /// go to a saved location by opening its saved render: (view, render id, name)
+    GoSaved(View, String, String),
     SaveLocation,
     Toggle(Popup),
 }
@@ -171,6 +226,8 @@ pub enum ToVideo {
     Open(String),
     OpenOld(String),
     StopRender,
+    /// a new project panning along this stretch of a line of stars, at this half-width
+    AlongLine(Box<algfrac::lines::LocusPath>, f64),
 }
 
 /// What the explorer shows of the video window: whether it's open, and a render's progress.
@@ -235,11 +292,23 @@ pub struct Explorer {
     pub shape: ImageShape,
     pub square: usize,
     pub wide_height: usize,
+    /// a phone screen's size (one of `PORTRAIT`)
+    pub portrait: (usize, usize),
     fill_size: Option<(usize, usize)>,
     /// a new fill size waiting to be rendered, and since when
     fill_changed: Option<((usize, usize), Instant)>,
+    /// saved locations' renders being written
+    keeping: Vec<mpsc::Receiver<Result<(), String>>>,
     /// clicks move the zoom box onto the nearest flower
     pub snap: bool,
+    /// draw the predicted lines of stars (see algfrac::lines)
+    pub lines: bool,
+    /// the lines of stars found in the shown render (which one: its id)
+    line_cache: Option<(u64, Arc<Vec<FoundLine>>)>,
+    /// finding them, in the background
+    line_job: Option<(u64, mpsc::Receiver<Vec<FoundLine>>)>,
+    /// a video asked for from the image's menu (a pan along a line)
+    pending_video: Option<ToVideo>,
     /// draw the number line along the real axis (in saved images too)
     pub number_line: bool,
 }
@@ -252,6 +321,7 @@ impl Explorer {
             max: s.get::<i32>("explore.max").unwrap_or(12).clamp(1, MAX_COEF),
             zero: true, // 0 is always an allowed coefficient
             zero_root: s.flag("explore.zero_root").unwrap_or(true),
+            no_orbs: s.flag("explore.no_orbs").unwrap_or(false),
         };
         let square = s.get::<usize>("explore.width").filter(|w| RESOLUTIONS.contains(w)).unwrap_or(512);
         let search = Search { order: s.get::<usize>("explore.order").unwrap_or(3).clamp(1, 16), coefs, width: square, height: square };
@@ -291,9 +361,15 @@ impl Explorer {
             shape: s.str("explore.shape").and_then(|t| ImageShape::ALL.into_iter().find(|x| x.key() == t)).unwrap_or(ImageShape::Square),
             square,
             wide_height: s.get::<usize>("explore.wide_height").filter(|h| WIDE_HEIGHTS.contains(h)).unwrap_or(720),
+            portrait: s.str("explore.portrait").and_then(portrait_size).unwrap_or((1080, 2400)),
             fill_size: None,
             fill_changed: None,
+            keeping: Vec::new(),
             snap: s.flag("explore.snap").unwrap_or(false),
+            lines: s.flag("explore.lines").unwrap_or(false),
+            line_cache: None,
+            line_job: None,
+            pending_video: None,
             number_line: s.flag("explore.number_line").unwrap_or(false),
         }
     }
@@ -303,6 +379,7 @@ impl Explorer {
         match self.shape {
             ImageShape::Square => Some((self.square, self.square)),
             ImageShape::Wide => Some((algfrac::video::frame_width(self.wide_height, 16.0 / 9.0), self.wide_height)),
+            ImageShape::Portrait => Some(self.portrait),
             ImageShape::Fill => self.fill_size,
         }
     }
@@ -313,10 +390,13 @@ impl Explorer {
         s.set("explore.set", c.set.name());
         s.set("explore.max", c.max);
         s.set_flag("explore.zero_root", c.zero_root);
+        s.set_flag("explore.no_orbs", c.no_orbs);
         s.set("explore.width", self.square);
         s.set("explore.wide_height", self.wide_height);
+        s.set("explore.portrait", format!("{}x{}", self.portrait.0, self.portrait.1));
         s.set("explore.shape", self.shape.key());
         s.set_flag("explore.snap", self.snap);
+        s.set_flag("explore.lines", self.lines);
         s.set_flag("explore.number_line", self.number_line);
         s.set_flag("explore.auto_order", self.auto_order);
         s.set_flag("explore.auto_max", self.auto_max);
@@ -362,8 +442,18 @@ impl Explorer {
             self.auto_note.clear();
             return;
         }
+        let key = self.auto_key_for(view);
+        if self.auto_key == Some(key) {
+            return;
+        }
+        self.auto_key = Some(key);
+        (self.search, self.auto_note) = auto_search(&mut shared.predictor, self.search, view, self.target_density, self.auto_order);
+    }
+
+    /// What the auto setting depends on, for `view` with the current settings.
+    fn auto_key_for(&self, view: View) -> AutoKey {
         let s = self.search;
-        let key = AutoKey {
+        AutoKey {
             view,
             size: (s.width, s.height),
             target: self.target_density,
@@ -371,12 +461,7 @@ impl Explorer {
             // the inputs, leaving out the setting being chosen
             order: if self.auto_order { 0 } else { s.order },
             coefs: if self.auto_max { Coefs { max: 0, ..s.coefs } } else { s.coefs },
-        };
-        if self.auto_key == Some(key) {
-            return;
         }
-        self.auto_key = Some(key);
-        (self.search, self.auto_note) = auto_search(&mut shared.predictor, s, view, self.target_density, self.auto_order);
     }
 
     /// Starts rendering `view` with the current search settings (cancelling any running
@@ -403,43 +488,142 @@ impl Explorer {
             let res = match Plan::new(search.order, &search.coefs, false) {
                 Err(e) => Err(e),
                 Ok(plan) => match render_axes(&plan, re, im, threads, &c2, &r2) {
-                    Some(r) => Ok(r),
+                    Some(r) => Ok((r, None)),
                     None => return, // cancelled
                 },
             };
             let _ = tx.send(res);
             super::repaint_now(&ctx2);
         });
-        self.job = Some(Job { search, view, cancel, rows, height, started: Instant::now(), rx });
+        self.job = Some(Job { search, view, cancel, rows, height, started: Instant::now(), rx, opening: None });
     }
 
-    fn show(&mut self, render: Arc<Render>, view: View, search: Search) {
+    fn show(&mut self, render: Arc<Render>, view: View, search: Search, saved: bool) {
         let stats = Stats::new(&render);
-        self.shown = Some(Shown { render, stats, view, search });
+        static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SHOWN.fetch_add(1, Ordering::Relaxed);
+        self.shown = Some(Shown { render, stats, view, search, saved, id });
         self.shown_gen += 1;
     }
 
-    /// Moves to a new view, remembering the current one for Back.
-    pub fn navigate(&mut self, ctx: &egui::Context, shared: &mut Shared, view: View) {
+    /// Remembers the current view for Back.
+    fn push_history(&mut self) {
         if self.shown.is_some() {
             self.history.push(self.current_view());
             if self.history.len() > HISTORY_LEN {
                 self.history.remove(0);
             }
         }
+    }
+
+    /// Moves to a new view, remembering the current one for Back.
+    pub fn navigate(&mut self, ctx: &egui::Context, shared: &mut Shared, view: View) {
+        self.push_history();
         self.target = None;
         self.start(ctx, shared, view);
     }
 
-    /// Picks up a finished render.
-    fn poll(&mut self, ctx: &egui::Context) {
+    /// Goes to saved location `name`, at `view`, by reading its saved render `id` (in the
+    /// background) and taking on the settings it was saved with. If it can't be read,
+    /// the view is rendered instead.
+    fn open_saved(&mut self, ctx: &egui::Context, view: View, id: String, name: String) {
+        if let Some(job) = self.job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.push_history();
+        self.target = None;
+        self.requested = view;
+        self.changed = None;
+        let (tx, rx) = mpsc::channel();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = algfrac::saved::read(&id).map(|(settings, header, r)| (r, Some(SavedInfo { header, settings }))).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+            super::repaint_now(&ctx2);
+        });
+        let (cancel, rows) = Default::default();
+        self.job = Some(Job { search: self.search, view, cancel, rows, height: 1, started: Instant::now(), rx, opening: Some(name) });
+    }
+
+    /// Takes on a saved render's settings: what it was searched for, its image shape and
+    /// size, its colours and the number line. The auto order / max coefficient are left
+    /// on or off, but don't change the search until the view does.
+    fn restore(&mut self, info: &SavedInfo, r: &Render, view: View) -> Search {
+        let (h, s) = (&info.header, &info.settings);
+        self.search = Search { order: h.order, coefs: Coefs { zero: true, ..h.coefs }, width: r.width, height: r.height };
+        if s.str("style.by").is_some() {
+            self.style = s.style("style.");
+        }
+        self.number_line = s.flag("number_line").unwrap_or(self.number_line);
+        let size = (r.width, r.height);
+        match s.str("shape") {
+            Some("square") if r.width == r.height && RESOLUTIONS.contains(&r.width) => (self.shape, self.square) = (ImageShape::Square, r.width),
+            Some("wide") if WIDE_HEIGHTS.contains(&r.height) && algfrac::video::frame_width(r.height, 16.0 / 9.0) == r.width => {
+                (self.shape, self.wide_height) = (ImageShape::Wide, r.height)
+            }
+            Some("portrait") if PORTRAIT.iter().any(|p| (p.0, p.1) == size) => (self.shape, self.portrait) = (ImageShape::Portrait, size),
+            Some("fill") => self.shape = ImageShape::Fill,
+            _ => {}
+        }
+        self.requested = view;
+        self.applied = self.search.key();
+        self.changed = None;
+        if self.auto_order || self.auto_max {
+            self.auto_key = Some(self.auto_key_for(view));
+        }
+        self.auto_note.clear();
+        self.search
+    }
+
+    /// Saves the shown render with the settings it's shown with, for a saved location
+    /// (in the background); returns its id. Problems are reported in the status bar.
+    pub(super) fn keep_render(&mut self) -> Option<String> {
+        let sh = self.shown.as_ref()?;
+        let mut s = algfrac::settings::Settings::default();
+        s.set("shape", self.shape.key());
+        s.set_flag("number_line", self.number_line);
+        s.set_style("style.", &self.style);
+        s.set_view("view", sh.view);
+        let (id, r, order, coefs) = (algfrac::saved::new_id(), sh.render.clone(), sh.search.order, sh.search.coefs);
+        let (tx, rx) = mpsc::channel();
+        let id2 = id.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(algfrac::saved::write(&id2, &s, &r, order, &coefs).map_err(|e| e.to_string()));
+        });
+        self.keeping.push(rx);
+        Some(id)
+    }
+
+    /// Picks up a finished render, or a saved one that's been read.
+    fn poll(&mut self, ctx: &egui::Context, shared: &mut Shared) {
+        self.keeping.retain(|rx| match rx.try_recv() {
+            Ok(Err(e)) => {
+                self.status = format!("Could not save the location's render: {e}");
+                false
+            }
+            Ok(Ok(())) | Err(mpsc::TryRecvError::Disconnected) => false,
+            Err(mpsc::TryRecvError::Empty) => true,
+        });
         let Some(job) = &self.job else { return };
         match job.rx.try_recv() {
-            Ok(Ok(render)) => {
+            Ok(Ok((render, None))) => {
                 let job = self.job.take().unwrap();
                 let render = Arc::new(render);
                 self.status = format!("Rendered {}x{} in {:.2}s", render.width, render.height, job.started.elapsed().as_secs_f64());
-                self.show(render, job.view, job.search);
+                self.show(render, job.view, job.search, false);
+            }
+            Ok(Ok((render, Some(info)))) => {
+                let job = self.job.take().unwrap();
+                let search = self.restore(&info, &render, job.view);
+                self.status = format!("Opened '{}' as it was saved ({}x{}, order {}, max {})", job.opening.unwrap_or_default(), render.width, render.height, search.order, search.coefs.max);
+                self.show(Arc::new(render), job.view, search, true);
+            }
+            Ok(Err(e)) if job.opening.is_some() => {
+                // render it instead
+                let view = job.view;
+                self.job = None;
+                self.start(ctx, shared, view);
+                self.status = format!("Couldn't open the saved render ({e}), so rendering it again");
             }
             Ok(Err(e)) => {
                 self.status = format!("Error: {e}");
@@ -461,7 +645,7 @@ impl Explorer {
         let scale = sh.stats.scale(&self.style);
         colourise_into(&sh.render, &sh.stats, &self.style, &scale, &mut pixels, |[r, g, b]| Color32::from_rgb(r, g, b));
         let (w, h) = (sh.render.width, sh.render.height);
-        if self.number_line {
+        if self.number_line && self.style.by.transform().is_none() {
             numberline::draw_pixels(&mut pixels, w, h, &image_region(sh.view, w, h), |c| [c.r(), c.g(), c.b()], |[r, g, b]| Color32::from_rgb(r, g, b));
         }
         let img = ColorImage { size: [w, h], pixels };
@@ -478,12 +662,13 @@ impl Explorer {
         let (v, s, st) = (sh.view, sh.search, self.style);
         let c = s.coefs;
         Some(format!(
-            "alg_o{}_m{}{}{}{}_{:+.8}{:+.8}i_hw{:.3e}_{}px_{}_{}{}",
+            "alg_o{}_m{}{}{}{}{}_{:+.8}{:+.8}i_hw{:.3e}_{}px_{}_{}{}",
             s.order,
             c.max,
             c.set.tag(),
             if c.zero { "" } else { "_nz" },
             if c.zero_root { "_r0" } else { "" },
+            if c.no_orbs { "_noorbs" } else { "" },
             v.cr,
             v.ci,
             v.hw,
@@ -504,7 +689,7 @@ impl Explorer {
         });
         let mut rgb = colourise(&sh.render, &sh.stats, &self.style);
         let (w, h) = (sh.render.width, sh.render.height);
-        if self.number_line {
+        if self.number_line && self.style.by.transform().is_none() {
             numberline::draw(&mut rgb, w, h, &image_region(sh.view, w, h));
         }
         let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -533,14 +718,15 @@ impl Explorer {
                 shared.groups.len() - 1
             }
         };
+        let render = self.keep_render();
         let g = &mut shared.groups[gi];
         let at = match g.locations.iter().position(|l| l.name == name) {
             Some(i) => {
-                g.locations[i].view = view;
+                (g.locations[i].view, g.locations[i].render) = (view, render);
                 i
             }
             None => {
-                g.locations.push(Location { name: name.clone(), view });
+                g.locations.push(Location { name: name.clone(), view, render });
                 g.locations.len() - 1
             }
         };
@@ -556,7 +742,8 @@ impl Explorer {
     /// The toolbar, the settings strip, the status bar and the image. Returns what's asked
     /// of the video window.
     pub fn update(&mut self, ctx: &egui::Context, shared: &mut Shared, video: &VideoInfo) -> Option<ToVideo> {
-        self.poll(ctx);
+        self.poll(ctx, shared);
+        let opening = self.job.as_ref().is_some_and(|j| j.opening.is_some());
         if self.shown.is_none() && self.job.is_none() && self.status.is_empty() {
             if self.wanted_size().is_some() {
                 let v = self.requested;
@@ -568,7 +755,7 @@ impl Explorer {
         // filling the window: a new size (the window resized, or Fill just chosen)
         // re-renders once it has stayed the same for a moment
         if let (ImageShape::Fill, Some(size), Some(sh), None) = (self.shape, self.fill_size, &self.shown, &self.job) {
-            if (sh.render.width, sh.render.height) != size {
+            if (sh.render.width, sh.render.height) != size && !sh.saved {
                 match self.fill_changed {
                     Some((s, t)) if s == size => {
                         if t.elapsed() >= Duration::from_millis(400) {
@@ -590,10 +777,13 @@ impl Explorer {
         // order / coefficient changes re-render the current region (after a short pause,
         // so dragging a value doesn't start a render for every intermediate step);
         // with an auto setting on, so do changes to the target density or resolution
+        // (not while a saved render is being opened: it brings its own settings)
         let v = self.requested;
-        self.apply_auto(shared, v);
+        if !opening {
+            self.apply_auto(shared, v);
+        }
         let key = self.search.key();
-        if key != self.applied {
+        if key != self.applied && !opening {
             match self.changed {
                 Some((k, t)) if k == key => {
                     if t.elapsed() >= Duration::from_millis(400) {
@@ -717,6 +907,7 @@ impl Explorer {
                 }
             }
             Some(Action::Go(v)) => self.navigate(ctx, shared, v),
+            Some(Action::GoSaved(v, id, name)) => self.open_saved(ctx, v, id, name),
             Some(Action::SaveLocation) => {
                 self.save_location(shared);
                 self.open.retain(|&p| p != Popup::SaveLocation);
@@ -727,7 +918,7 @@ impl Explorer {
         if shared.reset {
             self.reset(ctx, shared);
         }
-        to_video
+        to_video.or(self.pending_video.take())
     }
 
     /// Every setting back to its default (the view stays).
@@ -770,6 +961,20 @@ impl Explorer {
                 .clicked()
             {
                 self.snap = !self.snap;
+            }
+            if ui
+                .add(egui::Button::new("📐 Lines").selected(self.lines))
+                .on_hover_text(
+                    "Find the lines of stars in the picture and draw them: strings of beads, where the stars come\n\
+                     from polynomials in a sequence p, p + q, p + 2q, ... Around a flower they curve out of it like the\n\
+                     field lines of a magnet; at higher orders the unit circle is one. Only lines with several times\n\
+                     as many stars on them as chance would give are drawn, brighter the stronger they are.\n\
+                     Right-click on the image to centre the view on one; a video's pan can then follow it\n\
+                     (follow line, in the video window).",
+                )
+                .clicked()
+            {
+                self.lines = !self.lines;
             }
             if ui
                 .add(egui::Button::new("📏 Number line").selected(self.number_line))
@@ -951,7 +1156,10 @@ impl Explorer {
                     }
                 })
                 .response
-                .on_hover_text("Square, widescreen, or the size of the window's image area (re-rendered when the window changes size)");
+                .on_hover_text(
+                    "Square, widescreen, a phone's screen held upright (for wallpapers),\n\
+                     or the size of the window's image area (re-rendered when the window changes size)",
+                );
             let tip = "Pixels. Changing it doesn't re-render: press Refresh or zoom in to use it.";
             match self.shape {
                 ImageShape::Square => {
@@ -977,13 +1185,31 @@ impl Explorer {
                         .response
                         .on_hover_text(tip);
                 }
+                ImageShape::Portrait => {
+                    let (w, h) = self.portrait;
+                    egui::ComboBox::from_id_salt("portrait res")
+                        .selected_text(format!("{w} x {h}"))
+                        .show_ui(ui, |ui| {
+                            for (w, h, what) in PORTRAIT {
+                                ui.selectable_value(&mut self.portrait, (w, h), format!("{w} x {h}   {what}"));
+                            }
+                        })
+                        .response
+                        .on_hover_text(format!(
+                            "{tip}\nThe view's half-width is half the image's height, so a tall image shows a narrow strip of the plane."
+                        ));
+                }
                 ImageShape::Fill => {
                     if let Some((w, h)) = self.fill_size {
                         ui.weak(format!("{w} x {h}"));
                     }
                 }
             }
-            if let Some(job) = &self.job {
+            if let Some(name) = self.job.as_ref().and_then(|j| j.opening.as_ref()) {
+                ui.add_space(12.0);
+                ui.spinner();
+                ui.label(format!("Opening the saved render of '{name}'..."));
+            } else if let Some(job) = &self.job {
                 ui.add_space(12.0);
                 let done = job.rows.load(Ordering::Relaxed);
                 let frac = done as f32 / job.height.max(1) as f32;
@@ -1089,6 +1315,50 @@ impl Explorer {
                 flower = Some((v.hw, re, im));
                 ui.close_menu();
             }
+            if ui
+                .button("📐 Centre on the line here")
+                .on_hover_text("Move the centre onto the nearest line of stars within the zoom box (with 📐 Lines on)")
+                .clicked()
+            {
+                let r = v.hw / zoom;
+                let lines = self.line_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+                let best = lines.iter().enumerate().map(|(k, l)| (k, l.nearest((re, im)))).filter(|(_, n)| n.1 <= r).min_by(|a, b| a.1 .1.total_cmp(&b.1 .1));
+                match best {
+                    Some((k, ((cr, ci), _))) => {
+                        menu_action = Some(Action::Go(View { cr, ci, hw: v.hw }));
+                        self.status = format!("Centred on a line of stars ({} on it here, step {})", lines[k].stars, poly_text(&lines[k].pencil.q));
+                    }
+                    None if !self.lines => self.status = "Turn on 📐 Lines first, to find the lines of stars in the picture".into(),
+                    None => self.status = "No line of stars found within the zoom box there".into(),
+                }
+                ui.close_menu();
+            }
+            // a pan video along the line here, either way (the arrows show which way it heads)
+            let lines = self.line_cache.as_ref().filter(|c| c.0 == sh.id && self.lines).map(|c| c.1.clone()).unwrap_or_default();
+            let near = lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| l.nearest_sample((re, im)).map(|(k, d)| (i, k, d)))
+                .filter(|&(_, _, d)| d <= v.hw / zoom)
+                .min_by(|a, b| a.2.total_cmp(&b.2));
+            if let Some((i, k, _)) = near {
+                let (dx, dy) = lines[i].heading(k);
+                for up in [true, false] {
+                    let (x, y) = if up { (dx, dy) } else { (-dx, -dy) };
+                    let arrow = ["→", "↗", "↑", "↖", "←", "↙", "↓", "↘"][((y.atan2(x) / std::f64::consts::FRAC_PI_4).round() as i64).rem_euclid(8) as usize];
+                    let tip = format!(
+                        "A new video that pans along this line of stars, {PAN_ALONG} frame heights this way, following it exactly\n\
+                         (follow line, in the video window). Its frames are this view's size."
+                    );
+                    if ui.button(format!("🎬 Pan video along this line {arrow}")).on_hover_text(tip).clicked() {
+                        match lines[i].stretch(k, up, PAN_ALONG * 2.0 * v.hw) {
+                            Some(path) => self.pending_video = Some(ToVideo::AlongLine(Box::new(path), v.hw)),
+                            None => self.status = "That line can't be followed that way from here".into(),
+                        }
+                        ui.close_menu();
+                    }
+                }
+            }
             ui.separator();
             if ui.button("Copy this point").clicked() {
                 ui.ctx().copy_text(complex_text(re, im));
@@ -1122,6 +1392,53 @@ impl Explorer {
                 sh.stats.length(i),
                 sh.stats.height(i),
             );
+            // the line under the cursor, if the lines are shown
+            let near = 4.0 * 2.0 * hy / rect.height() as f64;
+            if let Some((_, lines)) = self.line_cache.as_ref().filter(|_| self.lines) {
+                if let Some(l) = lines.iter().find(|l| l.nearest((re, im)).1 < near) {
+                    self.hover += &format!("    on a line of {} stars (step {})", l.stars, poly_text(&l.pencil.q));
+                }
+            }
+        }
+
+        // the lines of stars found in the picture (worked out in the background)
+        if self.lines {
+            let key = sh.id;
+            if let Some((k, rx)) = &self.line_job {
+                match rx.try_recv() {
+                    Ok(found) => {
+                        self.line_cache = Some((*k, Arc::new(found)));
+                        self.line_job = None;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => self.line_job = None,
+                    Err(mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(Duration::from_millis(100)),
+                }
+            }
+            let have = self.line_cache.as_ref().is_some_and(|c| c.0 == key);
+            if !have && self.line_job.as_ref().is_none_or(|j| j.0 != key) {
+                let (tx, rx) = mpsc::channel();
+                let (r, ctx) = (sh.render.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(lines_in(&r));
+                    super::repaint_now(&ctx);
+                });
+                self.line_job = Some((key, rx));
+            }
+            let painter = painter.with_clip_rect(rect.intersect(full));
+            let lines = self.line_cache.as_ref().filter(|c| c.0 == key).map(|c| c.1.clone()).unwrap_or_default();
+            let strongest = lines.iter().map(|l| l.excess).fold(1.0, f64::max);
+            for l in lines.iter() {
+                // faint enough to see the stars under them; fainter still for the weaker lines
+                let alpha = (60.0 + 110.0 * (l.excess / strongest)).min(170.0) as u8;
+                let colour = Color32::from_rgba_unmultiplied(110, 225, 255, alpha);
+                for &(a, b) in &l.parts {
+                    let pts: Vec<Pos2> = l.drawn[a..=b].iter().map(|&(x, y)| to_screen(x, y)).collect();
+                    painter.add(egui::Shape::line(pts, Stroke::new(1.0_f32, colour)));
+                }
+            }
+            if !have {
+                painter.text(rect.left_top() + vec2(8.0, 8.0), egui::Align2::LEFT_TOP, "finding the lines of stars…", egui::FontId::proportional(13.0), Color32::from_white_alpha(180));
+            }
         }
 
         // zoom box

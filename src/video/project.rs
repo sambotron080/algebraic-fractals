@@ -2,16 +2,25 @@
 //! colouring and the output), its file (`projects/<name>.afvideo` in the settings
 //! folder), the edits made to its waypoints, and bringing in the old video maker's paths.
 
-use super::frames::{auto_maxes, AutoInputs, Colouring, Frames, LhScale, Shape, COEF_STEPS, FPS, HEIGHTS, QUALITY};
+use super::frames::{auto_maxes, AutoInputs, Colouring, Frames, LhScale, Shape, COEF_STEPS, FPS, QUALITY};
 use super::{simplest_quadratic, ZoomPath, DEFAULT_PAN};
 use crate::colour::{ColourBy, Colormap, Style};
 use crate::common::{complex_text, file_safe, quadratic_text, settings_dir, OldPlace, View, MAX_COEF};
 use crate::density::Predictor;
-use crate::engine::{CoefSet, Coefs};
+use crate::engine::{CoefSet, Coefs, Plan, Region};
+use crate::lines::{find_lines, path_between, poly_text, stars_of, LocusPath};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub const EXTENSION: &str = "afvideo";
+/// "Follow line" looks for lines in a square render FOLLOW_AREA frame heights across
+/// around the first waypoint (2.5 times that if it finds none), at the frame's pixel
+/// size but at most FOLLOW_PIXELS across, that pass within FOLLOW_NEAR of a frame
+/// height of both waypoints.
+pub const FOLLOW_AREA: f64 = 1.0;
+pub const FOLLOW_PIXELS: usize = 1200;
+pub const FOLLOW_NEAR: f64 = 0.1;
 /// The project kept when the program closes with unsaved changes.
 pub const LAST_SESSION: &str = "(last session)";
 
@@ -154,11 +163,13 @@ impl VideoProject {
         let p = &mut self.frames.path;
         p.pan.resize(n, DEFAULT_PAN);
         p.flower.resize(n, false);
+        p.line.resize(n, None);
     }
 
     /// Inserts a waypoint at `i` (0 < i), with its own settings, and the segment from it
-    /// to the next at `pan` and `flower`.
-    fn insert(&mut self, i: usize, name: String, view: View, max: i32, auto: bool, pan: f64, flower: bool) {
+    /// to the next at `pan` and `flower`, following `line`.
+    #[allow(clippy::too_many_arguments)]
+    fn insert(&mut self, i: usize, name: String, view: View, max: i32, auto: bool, pan: f64, flower: bool, line: Option<LocusPath>) {
         self.fix_segments();
         let f = &mut self.frames;
         f.path.stops.insert(i, view);
@@ -166,9 +177,11 @@ impl VideoProject {
         if i < f.path.stops.len() - 1 {
             f.path.pan.insert(i, pan);
             f.path.flower.insert(i, flower);
+            f.path.line.insert(i, line);
         } else {
             f.path.pan.push(pan);
             f.path.flower.push(flower);
+            f.path.line.push(line);
         }
         f.maxes.insert(i, max);
         self.names.insert(i, name);
@@ -180,27 +193,34 @@ impl VideoProject {
     pub fn add_after(&mut self, i: usize, name: &str, view: View) -> usize {
         let i = i.min(self.len() - 1);
         let max = self.frames.maxes[i];
-        self.insert(i + 1, name.to_string(), view, max, true, DEFAULT_PAN, false);
+        self.insert(i + 1, name.to_string(), view, max, true, DEFAULT_PAN, false, None);
         i + 1
     }
 
     /// Adds a waypoint in the middle of the segment after waypoint `i` (or before it, for
     /// the finish), where the video already passes: the video doesn't change until it's
-    /// moved. Returns its index.
+    /// moved. Returns its index. A followed line is split between the two halves.
     pub fn insert_halfway(&mut self, i: usize) -> usize {
         self.fix_segments();
         let i = i.min(self.len() - 2); // segment i .. i + 1
         let p = &self.frames.path;
         let k = p.stop_frame(i) + p.steps(i) / 2;
         let (view, pan, flower) = (p.view(k), p.pan_speed(i), p.keeps_flower(i));
+        let halves = p.follows(i).and_then(|l| l.split(p.along(k).1));
         let max = self.frames.max(k).round() as i32;
         let auto = self.auto[i] && self.auto[i + 1];
-        self.insert(i + 1, format!("waypoint {}", i + 2), view, max, auto, pan, flower);
+        let (first, second) = match halves {
+            Some((a, b)) => (Some(a), Some(b)),
+            None => (None, None),
+        };
+        self.frames.path.line[i] = first;
+        self.insert(i + 1, format!("waypoint {}", i + 2), view, max, auto, pan, flower, second);
         i + 1
     }
 
     /// Removes waypoint `i` (keeping at least two). The segments either side merge, with
-    /// the earlier one's pan speed and flower setting.
+    /// the earlier one's pan speed and flower setting, and still follow their line if
+    /// both followed the same one.
     pub fn delete(&mut self, i: usize) {
         let n = self.len();
         if n <= 2 || i >= n {
@@ -208,22 +228,38 @@ impl VideoProject {
         }
         self.fix_segments();
         let f = &mut self.frames;
+        if i > 0 && i < n - 1 {
+            let joined = match (f.path.follows(i - 1), f.path.follows(i)) {
+                (Some(a), Some(b)) => a.join(b),
+                _ => None,
+            };
+            f.path.line[i - 1] = joined;
+        }
         f.path.stops.remove(i);
         f.path.pan.remove(i.min(n - 2));
         f.path.flower.remove(i.min(n - 2));
+        f.path.line.remove(i.min(n - 2));
         f.maxes.remove(i);
         self.names.remove(i);
         self.auto.remove(i);
     }
 
     /// Swaps waypoints `i` and `i + 1` (their views, names and max coefficients; the
-    /// segments stay where they are).
+    /// segments stay where they are). The segment between them runs its line backwards;
+    /// the ones either side go straight.
     pub fn swap(&mut self, i: usize) {
         if i + 1 >= self.len() {
             return;
         }
+        self.fix_segments();
         let f = &mut self.frames;
         f.path.stops.swap(i, i + 1);
+        f.path.line[i] = f.path.line[i].as_ref().and_then(|l| l.reversed());
+        for j in [i.checked_sub(1), Some(i + 1)].into_iter().flatten() {
+            if let Some(l) = f.path.line.get_mut(j) {
+                *l = None;
+            }
+        }
         f.maxes.swap(i, i + 1);
         self.names.swap(i, i + 1);
         self.auto.swap(i, i + 1);
@@ -236,6 +272,10 @@ impl VideoProject {
         f.path.stops.reverse();
         f.path.pan.reverse();
         f.path.flower.reverse();
+        f.path.line.reverse();
+        for l in f.path.line.iter_mut() {
+            *l = l.as_ref().and_then(|l| l.reversed());
+        }
         f.maxes.reverse();
         self.names.reverse();
         self.auto.reverse();
@@ -265,6 +305,80 @@ impl VideoProject {
         }
     }
 
+    /// The line of stars for segment i (waypoint i to i + 1) to follow: of the lines found
+    /// in a render around waypoint i (a square FOLLOW_AREA frame heights across, at its
+    /// max coefficient), the one passing nearest both waypoints, within FOLLOW_NEAR of a
+    /// frame height. About as slow as rendering one frame, so the app runs it in the
+    /// background; `cancel` stops it.
+    pub fn find_follow(&self, i: usize, threads: usize, cancel: &AtomicBool) -> Result<LocusPath, String> {
+        let f = &self.frames;
+        if i + 1 >= self.len() {
+            return Err("no segment there".into());
+        }
+        let (a, b) = (f.path.stops[i], f.path.stops[i + 1]);
+        let plan = Plan::new(f.order, &Coefs { max: f.maxes[i].clamp(1, MAX_COEF), ..f.coefs }, false)?;
+        let (tol_a, tol_b) = (2.0 * FOLLOW_NEAR * a.hw, 2.0 * FOLLOW_NEAR * b.hw);
+        let mut through_a = false;
+        // At the frame's own pixel size, which the max coefficient suits: lines show where
+        // there are a few stars per hundred pixels. A wider patch if a small one doesn't
+        // hold enough stars to show the line.
+        let px = 2.0 * a.hw / f.height.max(16) as f64;
+        for grow in [1.0, 2.5] {
+            let r = grow * FOLLOW_AREA * a.hw; // FOLLOW_AREA frame heights across, grown
+            let w = ((2.0 * r / px).round() as usize).clamp(64, FOLLOW_PIXELS);
+            let render = crate::engine::render(&plan, &Region::square(a.cr, a.ci, r, w), threads, cancel, &AtomicUsize::new(0)).ok_or("stopped")?;
+            let px = 2.0 * r / (w - 1) as f64;
+            let view = (a.cr - r, a.cr + r, a.ci - r, a.ci + r);
+            let lines = find_lines(&stars_of(&render), view, px, 0.75, 3.0, 8, 24);
+            if let Some(p) = path_between(&lines, (a.cr, a.ci), tol_a, (b.cr, b.ci), tol_b) {
+                return Ok(p);
+            }
+            through_a |= lines.iter().any(|l| l.nearest((a.cr, a.ci)).1 <= tol_a);
+        }
+        Err(if through_a {
+            format!("The lines of stars at waypoint {} don't pass near waypoint {}", i + 1, i + 2)
+        } else {
+            format!("No line of stars passes through waypoint {} (put it on one: in the explorer, 📐 Lines, then right-click → Centre on the line here)", i + 1)
+        })
+    }
+
+    /// Makes segment i follow `line` (from `find_follow`), moving both waypoints exactly
+    /// onto its ends; or, with None, go straight again. Returns the status message.
+    pub fn set_follow(&mut self, i: usize, line: Option<LocusPath>) -> String {
+        self.fix_segments();
+        if i + 1 >= self.len() {
+            return String::new();
+        }
+        let p = &mut self.frames.path;
+        let Some(l) = line else {
+            p.line[i] = None;
+            return format!("The pan from waypoint {} to {} goes straight", i + 1, i + 2);
+        };
+        for (j, z) in [(i, l.start()), (i + 1, l.end())] {
+            p.stops[j] = View { cr: z.0, ci: z.1, ..p.stops[j] };
+        }
+        let msg = format!(
+            "The pan from waypoint {} to {} follows a line of stars (step {}, {} of its own stars on the way); both moved onto it",
+            i + 1,
+            i + 2,
+            poly_text(&l.pencil.q),
+            l.beads()
+        );
+        p.line[i] = Some(l);
+        msg
+    }
+
+    /// How far waypoint j is from the ends of the lines it starts or ends a segment on,
+    /// in frame heights (the larger, if two); 0 if none.
+    pub fn off_line(&self, j: usize) -> f64 {
+        let p = &self.frames.path;
+        let v = p.stops[j];
+        let gap = |z: (f64, f64)| (v.cr - z.0).hypot(v.ci - z.1) / (2.0 * v.hw);
+        let before = j.checked_sub(1).and_then(|i| p.follows(i)).map_or(0.0, |l| gap(l.end()));
+        let after = p.follows(j).map_or(0.0, |l| gap(l.start()));
+        before.max(after)
+    }
+
     /// The settings as `key<tab>value` lines, a `wp` line per waypoint.
     pub fn to_text(&self) -> String {
         let (f, s, o) = (&self.frames, &self.colouring.style, &self.output);
@@ -276,7 +390,7 @@ impl VideoProject {
         for i in 0..self.len() {
             let v = f.path.stops[i];
             wps += &format!(
-                "wp\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "wp\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 one_line(&self.names[i]),
                 v.cr,
                 v.ci,
@@ -284,13 +398,15 @@ impl VideoProject {
                 f.maxes[i],
                 self.auto[i] as u8,
                 f.path.pan_speed(i),
-                f.path.keeps_flower(i) as u8
+                f.path.keeps_flower(i) as u8,
+                f.path.follows(i).map_or(String::new(), |l| l.to_text())
             );
         }
         kv("order", f.order.to_string());
         kv("set", f.coefs.set.name().into());
         kv("zero", (f.coefs.zero as u8).to_string());
         kv("zero_root", (f.coefs.zero_root as u8).to_string());
+        kv("no_orbs", (f.coefs.no_orbs as u8).to_string());
         kv("target", self.target.to_string());
         kv("reuse", (f.reuse as u8).to_string());
         kv("step", f.step.to_string());
@@ -349,7 +465,8 @@ impl VideoProject {
                     let auto = num(5).is_none_or(|a| a != 0.0);
                     let pan = num(6).filter(|p| *p > 0.0).map_or(DEFAULT_PAN, |p| p.clamp(1e-4, 0.5));
                     let flower = num(7).is_some_and(|v| v != 0.0);
-                    wps.push((f[0].to_string(), view, max, auto, pan, flower));
+                    let line = f.get(8).and_then(|t| LocusPath::from_text(t));
+                    wps.push((f[0].to_string(), view, max, auto, pan, flower, line));
                 }
                 Some((key, value)) => {
                     kv.insert(key.trim().to_string(), value.trim().to_string());
@@ -396,8 +513,10 @@ impl VideoProject {
             rate: num("rate").map_or(1.01, |r| r.clamp(1.001, 4.0)),
             pan: wps[..n - 1].iter().map(|w| w.4).collect(),
             flower: wps[..n - 1].iter().map(|w| w.5).collect(),
+            line: wps[..n - 1].iter().map(|w| w.6.clone()).collect(),
         };
         let aa = num("smoothing").map_or(1, |v| (v as usize).clamp(1, 3));
+        let shape = get("shape").and_then(|t| Shape::ALL.into_iter().find(|s| s.short() == t)).unwrap_or(Shape::Wide);
         Ok(VideoProject {
             frames: Frames {
                 path,
@@ -408,12 +527,13 @@ impl VideoProject {
                     max: wps[0].2,
                     zero: true, // (always allowed now; older files may say otherwise)
                     zero_root: flag("zero_root", true),
+                    no_orbs: flag("no_orbs", false),
                 },
                 fade: flag("fade", true),
                 reuse: flag("reuse", true),
                 step: num("step").map_or(1, |v| (v.max(0.0) as usize).min(COEF_STEPS.len() - 1)),
-                height: num("height").map(|h| h as usize).filter(|h| HEIGHTS.contains(h)).unwrap_or(720),
-                shape: get("shape").and_then(|t| Shape::ALL.into_iter().find(|s| s.short() == t)).unwrap_or(Shape::Wide),
+                height: shape.fit(num("height").map_or(720, |h| h as usize)),
+                shape,
                 aa,
             },
             names: wps.iter().map(|w| w.0.clone()).collect(),
@@ -553,11 +673,14 @@ mod tests {
             ("arm".to_string(), View { cr: 0.1, ci: -0.3, hw: 1e-5 }),
             ("finish".to_string(), View { cr: 1.0 / 3.0, ci: 2f64.sqrt() / 3.0, hw: 0.002 }),
         ];
-        let coefs = Coefs { set: CoefSet::Primes, max: 6, zero: true, zero_root: false };
+        let coefs = Coefs { set: CoefSet::Primes, max: 6, zero: true, zero_root: false, no_orbs: true };
         let mut p = VideoProject::new("dive", stops, 4, coefs, 3.5, Style::default(), "C:\\videos");
         p.frames.path.rate = 1.015;
         p.frames.path.pan = vec![0.02, 0.005];
         p.frames.path.flower = vec![false, true];
+        let th = std::f64::consts::TAU / 5.0;
+        let circle = crate::lines::Pencil { p: vec![1, 1, 1, 1, 1], q: vec![1, 0, 0, 0, 1] };
+        p.frames.path.line = vec![None, LocusPath::new(circle, 0.0, (th.cos(), th.sin()), 0.3)];
         p.frames.maxes = vec![6, 40, 155];
         p.auto = vec![true, false, true];
         (p.frames.fade, p.frames.step, p.frames.height, p.frames.shape, p.frames.aa) = (false, 2, 1080, Shape::Square, 2);
@@ -612,6 +735,63 @@ mod tests {
         let p = VideoProject::from_old_path(include_str!("../../tests/data/old.path"), "old", "C:\\v").unwrap();
         assert_eq!((p.len(), p.frames.maxes.clone(), p.colouring.style.cmap), (2, vec![6, 120], Colormap::Magma));
         assert_eq!(p.frames.path.stops[1].hw, 0.002);
+    }
+
+    /// "Follow line" finds a field line of the user's "lines not following" flower (a
+    /// root of 12x² − 7x + 5) through two waypoints on it, puts both exactly on it, and
+    /// the video then stays on it; halving the segment splits the line and deleting the
+    /// middle waypoint joins it again.
+    #[test]
+    fn follows_lines() {
+        use crate::lines::find_lines;
+        let beta = (7.0 / 24.0, (5.0f64 / 12.0 - 49.0 / 576.0).sqrt());
+        let (hw, m) = (1.25e-3, 40);
+        // a line near the flower, and two points along it
+        let plan = Plan::new(4, &Coefs::ints(m), false).unwrap();
+        let r = crate::engine::render(&plan, &Region::square(beta.0, beta.1, 5e-4, 200), 4, &AtomicBool::new(false), &AtomicUsize::new(0)).unwrap();
+        let px = 1e-3 / 199.0;
+        let lines = find_lines(&stars_of(&r), (beta.0 - 5e-4, beta.0 + 5e-4, beta.1 - 5e-4, beta.1 + 5e-4), px, 0.75, 3.0, 8, 24);
+        let (s, e) = lines[0].parts[0];
+        let (a, b) = (lines[0].points[s + (e - s) * 2 / 5].1, lines[0].points[s + (e - s) * 3 / 5].1);
+        let stops = vec![
+            ("a".to_string(), View { cr: a.0 + 1e-5, ci: a.1, hw }),
+            ("b".to_string(), View { cr: b.0, ci: b.1 - 1e-5, hw }),
+        ];
+        let mut p = VideoProject::new("field line", stops, 4, Coefs::ints(m), 4.0, Style::default(), "C:\\videos");
+        p.frames.maxes = vec![m, m];
+        let path = p.find_follow(0, 4, &AtomicBool::new(false)).unwrap();
+        let msg = p.set_follow(0, Some(path.clone()));
+        assert!(msg.contains("follows a line of stars"), "{msg}");
+        assert_eq!(p.frames.path.stops[0].cr, path.start().0);
+        assert_eq!(p.frames.path.stops[1].ci, path.end().1);
+        assert_eq!(p.off_line(0), 0.0);
+        // every frame's centre is on the line
+        for k in 0..p.frames.count() {
+            let v = p.frames.path.view(k);
+            let q = path.project((v.cr, v.ci));
+            assert!((v.cr - q.0).hypot(v.ci - q.1) < 1e-4 * hw, "frame {k}"); // (a 20th of a pixel at 1080p)
+        }
+        let frames = p.frames.count();
+        let i = p.insert_halfway(0);
+        assert!(p.frames.path.line.iter().all(|l| l.is_some()) && i == 1);
+        assert!(p.frames.count().abs_diff(frames) <= 2);
+        p.delete(1);
+        assert_eq!(p.frames.path.line, vec![Some(path.clone())]);
+        // reversed, it runs the other way along the same curve
+        p.reverse();
+        let back = p.frames.path.follows(0).unwrap();
+        assert!((back.start().0 - path.end().0).abs() < 1e-15 && (back.end().1 - path.start().1).abs() < 1e-15);
+        p.reverse();
+        // moved off the line afterwards: the path still ends at the waypoint
+        p.frames.path.stops[1].ci += 0.5 * hw;
+        assert!((p.off_line(1) - 0.25).abs() < 1e-9, "{}", p.off_line(1));
+        let end = p.frames.path.view(p.frames.count() - 1);
+        assert_eq!(end.ci, p.frames.path.stops[1].ci);
+        // straight again; and a waypoint in the flower's empty middle is on no line
+        p.set_follow(0, None);
+        assert_eq!(p.frames.path.follows(0), None);
+        p.frames.path.stops[0] = View { cr: beta.0, ci: beta.1 + 2e-6, hw: 2e-6 };
+        assert!(p.find_follow(0, 4, &AtomicBool::new(false)).is_err());
     }
 
     /// Waypoint edits keep the parallel lists in step.

@@ -97,6 +97,49 @@ fn main() {
         }
         return;
     }
+    if args.get(3).is_some_and(|a| a == "planes") {
+        // the planes spanned by each star and its 8 nearest neighbours, by how many stars
+        use algfrac::lines::Plane;
+        use std::collections::{HashMap, HashSet};
+        let pos: Vec<(f64, f64)> = stars.iter().map(|(_, z)| ((z.0 - r.re_axis[0]) / px, (r.im_axis[0] - z.1) / px)).collect();
+        let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        for (i, p) in pos.iter().enumerate() {
+            grid.entry(((p.0 / 16.0) as i64, (p.1 / 16.0) as i64)).or_default().push(i);
+        }
+        let mut planes: HashMap<Plane, HashSet<usize>> = HashMap::new();
+        for (i, p) in pos.iter().enumerate() {
+            let (cx, cy) = ((p.0 / 16.0) as i64, (p.1 / 16.0) as i64);
+            let mut near: Vec<(f64, usize)> = Vec::new();
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for &j in grid.get(&(cx + dx, cy + dy)).into_iter().flatten() {
+                        if j != i {
+                            near.push(((pos[j].0 - p.0).hypot(pos[j].1 - p.1), j));
+                        }
+                    }
+                }
+            }
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for &(_, j) in near.iter().take(8) {
+                if let Some(pl) = Plane::of(&stars[i].0, &stars[j].0) {
+                    planes.entry(pl).or_default().extend([i, j]);
+                }
+            }
+        }
+        let mut v: Vec<_> = planes.into_iter().collect();
+        v.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+        println!("{} planes", v.len());
+        for (pl, s) in v.iter().take(15) {
+            let all: Vec<usize> = (0..stars.len()).filter(|&i| pl.has(&stars[i].0)).collect();
+            let (mut lo, mut hi) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
+            for &i in &all {
+                lo = (lo.0.min(pos[i].0), lo.1.min(pos[i].1));
+                hi = (hi.0.max(pos[i].0), hi.1.max(pos[i].1));
+            }
+            println!("  {:5} from pairs, {:5} in all, x {:.0}..{:.0}, y {:.0}..{:.0}", s.len(), all.len(), lo.0, hi.0, lo.1, hi.1);
+        }
+        return;
+    }
     let lines = find_lines(&stars, view, px, 0.75, 3.0, 12, 40);
     if args.get(3).is_some_and(|a| a == "profile") {
         // the stars within 3 px of line k, by distance along it: (along, off) in pixels

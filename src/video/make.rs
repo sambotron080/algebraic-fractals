@@ -5,11 +5,12 @@
 
 use super::frames::{duration_text, Colouring, Frames, WaypointLevels, QUALITY};
 use super::project::{projects_dir, Format, VideoProject};
-use super::{reuse, Mp4Out};
+use super::reuse::{self, BlockKey};
+use super::Mp4Out;
 use crate::common::{file_safe, unused_stem};
 use crate::engine::{render_axes, Plan, Render};
 use crate::png::write_png_compressed;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -187,8 +188,11 @@ pub fn make_video(
     let started = Instant::now();
     let ladder = f.ladder();
     let pp = f.reuse.then(|| f.patch_plan(&ladder));
-    // with reuse: the rendered patches still needed by this or later frames
-    let mut patches: HashMap<usize, Render> = HashMap::new();
+    // with reuse: the rendered blocks of patches that the frame needs, and along a run of
+    // pans (which starts at waypoint `colour_run`), their colours
+    let mut blocks: HashMap<BlockKey, Render> = HashMap::new();
+    let mut colours: HashMap<BlockKey, Vec<u8>> = HashMap::new();
+    let mut colour_run: Option<usize> = None;
     let run = |re: Vec<f64>, im: Vec<f64>, max: i32| -> Result<Option<Render>, String> {
         let plan = Plan::new(f.order, &f.coefs_for(max), false)?;
         rows.store(0, Ordering::Relaxed);
@@ -197,7 +201,7 @@ pub fn make_video(
     };
     // the waypoints' levels, if the colouring needs them, measuring those not known yet
     let mut levels: Vec<WaypointLevels> = Vec::new();
-    if v.colouring.needs_levels() {
+    if v.colouring.needs_levels(&f.path) {
         for i in 0..f.path.stops.len() {
             if let Some(Some(l)) = v.levels.get(i) {
                 levels.push(l.clone());
@@ -218,21 +222,52 @@ pub fn make_video(
         }
         let t = Instant::now();
         let mut renders = Vec::new();
+        // a pan's frame: its renders coloured and averaged down
+        let mut images = Vec::new();
+        let style = &v.colouring.style;
+        let pan = match (&pp, style.by.transform()) {
+            (Some(_), None) => v.colouring.pan_scale(&f.path, &levels, k).zip(f.path.pan_run(k)),
+            _ => None,
+        };
         match &pp {
             Some(pp) => {
                 let g = f.geom(k);
+                // colours last for one run of pans
+                if pan.map(|p| p.1 .0) != colour_run {
+                    colours.clear();
+                    colour_run = pan.map(|p| p.1 .0);
+                }
                 for &(id, weight) in &pp.uses[k] {
                     let p = &pp.patches[id];
-                    if !patches.contains_key(&id) {
-                        let (re, im) = p.axes(p.all());
-                        let Some(r) = run(re, im, p.max)? else { break 'frames };
-                        patches.insert(id, r);
+                    let win = p.window(&g);
+                    if !reuse::fill_blocks(p, id, win, &mut blocks, |re, im| run(re, im, p.max))? {
+                        break 'frames;
                     }
-                    let r = reuse::crop(&patches[&id], p.window(&g));
-                    let st = f.stats(&r);
-                    renders.push((r, st, weight));
+                    match pan {
+                        Some((scale, _)) => {
+                            reuse::colour_blocks(p, id, win, &blocks, &mut colours, style, &scale);
+                            let (re, im) = p.axes(win);
+                            let mut lin = vec![0f32; g.w * g.h * 3];
+                            reuse::average_down(&reuse::gather_rgb(p, id, win, &colours), &re, &im, &g, 1.0, &mut lin);
+                            images.push((reuse::to_rgb(&lin), weight));
+                        }
+                        None => {
+                            let r = reuse::gather(p, id, win, &blocks);
+                            let st = f.stats(&r);
+                            renders.push((r, st, weight));
+                        }
+                    }
                 }
-                patches.retain(|id, _| pp.patches[*id].last > k);
+                // keep only the blocks the next frame needs
+                let keep: HashSet<BlockKey> = match k + 1 < n {
+                    true => {
+                        let g = f.geom(k + 1);
+                        pp.uses[k + 1].iter().flat_map(|&(id, _)| pp.patches[id].block_keys(id, pp.patches[id].window(&g))).collect()
+                    }
+                    false => HashSet::new(),
+                };
+                reuse::drop_blocks(&mut blocks, &keep);
+                reuse::drop_blocks(&mut colours, &keep);
             }
             None => {
                 for (max, re, im, weight) in f.jobs(&ladder, None, k) {
@@ -242,7 +277,10 @@ pub fn make_video(
                 }
             }
         }
-        let rgb = v.colouring.frame(f, k, &renders, &levels);
+        let rgb = match pan {
+            Some(_) => v.colouring.frame_from(f, k, images),
+            None => v.colouring.frame(f, k, &renders, &levels),
+        };
         if let Some(enc) = &mut enc {
             enc.push(&rgb)?;
         }
@@ -283,7 +321,7 @@ pub fn make_video(
 
 #[cfg(test)]
 mod tests {
-    use super::super::frames::{auto_maxes, AutoInputs, LhScale, Shape};
+    use super::super::frames::{auto_maxes, AutoInputs, Job, LhScale, Shape};
     use super::super::{encoder_config, ZoomPath};
     use super::*;
     use crate::colour::{ColourBy, Style};
@@ -458,6 +496,68 @@ mod tests {
         let mean = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32;
         assert!(mean < 3.0, "{mean}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pan's frames, made from samples coloured once, are the frames the preview makes
+    /// (each frame's windows rendered and coloured on the pan's fixed scale), and so is
+    /// the zoom after it; and a video stopped part way along the pan carries on with the
+    /// same frames.
+    #[test]
+    fn pan_frames_match_the_preview() {
+        let a = View { cr: 0.3, ci: 0.45, hw: 0.08 };
+        let b = View { cr: 0.38, ci: 0.42, ..a };
+        let stops = vec![a, b, View { cr: 0.4, ci: 0.42, hw: 0.05 }];
+        let frames = Frames {
+            path: ZoomPath { pan: vec![0.05, 0.05], ..ZoomPath::new(stops, 1.05) },
+            maxes: vec![5, 6, 7],
+            order: 3,
+            coefs: Coefs::ints(5),
+            fade: true,
+            reuse: true,
+            step: 1,
+            height: 72,
+            shape: Shape::Wide,
+            aa: 2,
+        };
+        let n = frames.count();
+        let pans = (0..n).filter(|&k| frames.path.pan_run(k).is_some()).count();
+        assert!(pans > 10 && pans < n, "{pans} of {n}");
+        let style = Style { by: ColourBy::Length, shade: true, smooth: true, ..Style::default() };
+        let colouring = Colouring { style, steady: false, lh: LhScale::Each, number_line: false };
+        assert!(colouring.needs_levels(&frames.path));
+        let v = VideoSettings { frames, colouring, levels: Vec::new(), fps: 30, qp: 20, threads: 4 };
+        let rows = (&AtomicUsize::new(0), &AtomicUsize::new(0));
+        let mut made = Vec::new();
+        make_video(&v, None, None, 0, &AtomicBool::new(false), rows, &mut |d| made.push(d.rgb)).unwrap();
+        assert_eq!(made.len(), n);
+
+        // the preview's way
+        let f = &v.frames;
+        let ladder = f.ladder();
+        let pp = f.patch_plan(&ladder);
+        let render = |(m, re, im, w): Job| {
+            let plan = Plan::new(f.order, &f.coefs_for(m), false).unwrap();
+            let r = render_axes(&plan, re, im, 4, &AtomicBool::new(false), &AtomicUsize::new(0)).unwrap();
+            let st = f.stats(&r);
+            (r, st, w)
+        };
+        let levels: Vec<WaypointLevels> =
+            (0..f.path.stops.len()).map(|i| f.levels_key(&ladder, i).2.into_iter().map(render).map(|(_, st, w)| (st.levels(), w)).collect()).collect();
+        for k in 0..n {
+            let renders: Vec<_> = f.jobs(&ladder, Some(&pp), k).into_iter().map(render).collect();
+            let want = v.colouring.frame(f, k, &renders, &levels);
+            let worst = want.iter().zip(&made[k]).map(|(&x, &y)| (x as i32 - y as i32).abs()).max().unwrap();
+            assert!(worst <= 1, "frame {k}: {worst}");
+        }
+
+        // stopped in the pan and carried on
+        let stop = pans / 2;
+        let cancel = AtomicBool::new(false);
+        let (_, done) = make_video(&v, None, None, 0, &cancel, rows, &mut |d| cancel.store(d.k + 1 == stop, Ordering::Relaxed)).unwrap();
+        assert_eq!(done, stop);
+        let mut rest = Vec::new();
+        make_video(&v, None, None, stop, &AtomicBool::new(false), rows, &mut |d| rest.push(d.rgb)).unwrap();
+        assert!(rest == made[stop..], "carrying on changed the frames");
     }
 
     /// Stopping before the first frame leaves no file behind.

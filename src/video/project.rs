@@ -8,7 +8,7 @@ use crate::colour::{ColourBy, Colormap, Style};
 use crate::common::{complex_text, file_safe, quadratic_text, settings_dir, OldPlace, View, MAX_COEF};
 use crate::density::Predictor;
 use crate::engine::{CoefSet, Coefs, Plan, Region};
-use crate::lines::{find_lines, path_between, poly_text, stars_of, LocusPath};
+use crate::lines::{find_lines, stars_of, LocusPath};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -205,8 +205,13 @@ impl VideoProject {
         let i = i.min(self.len() - 2); // segment i .. i + 1
         let p = &self.frames.path;
         let k = p.stop_frame(i) + p.steps(i) / 2;
-        let (view, pan, flower) = (p.view(k), p.pan_speed(i), p.keeps_flower(i));
+        let (mut view, pan, flower) = (p.view(k), p.pan_speed(i), p.keeps_flower(i));
         let halves = p.follows(i).and_then(|l| l.split(p.along(k).1));
+        if let Some((first, _)) = &halves {
+            // exactly where the first half ends, at the line's half-width
+            let (cr, ci) = first.end();
+            view = View { cr, ci, hw: p.stops[i].hw };
+        }
         let max = self.frames.max(k).round() as i32;
         let auto = self.auto[i] && self.auto[i + 1];
         let (first, second) = match halves {
@@ -305,20 +310,21 @@ impl VideoProject {
         }
     }
 
-    /// The line of stars for segment i (waypoint i to i + 1) to follow: of the lines found
-    /// in a render around waypoint i (a square FOLLOW_AREA frame heights across, at its
-    /// max coefficient), the one passing nearest both waypoints, within FOLLOW_NEAR of a
-    /// frame height. About as slow as rendering one frame, so the app runs it in the
-    /// background; `cancel` stops it.
-    pub fn find_follow(&self, i: usize, threads: usize, cancel: &AtomicBool) -> Result<LocusPath, String> {
+    /// The line of stars for segment i (from waypoint i) to follow: of the lines found in
+    /// a render around waypoint i (a square FOLLOW_AREA frame heights across, at its max
+    /// coefficient) that pass within FOLLOW_NEAR of a frame height of it, the nearest one
+    /// heading most nearly along `heading` (a direction on the plane), followed for
+    /// `length` (see `line_length`). About as slow as rendering one frame, so the app runs
+    /// it in the background; `cancel` stops it.
+    pub fn find_follow(&self, i: usize, heading: (f64, f64), length: f64, threads: usize, cancel: &AtomicBool) -> Result<LocusPath, String> {
         let f = &self.frames;
         if i + 1 >= self.len() {
             return Err("no segment there".into());
         }
-        let (a, b) = (f.path.stops[i], f.path.stops[i + 1]);
+        let a = f.path.stops[i];
         let plan = Plan::new(f.order, &Coefs { max: f.maxes[i].clamp(1, MAX_COEF), ..f.coefs }, false)?;
-        let (tol_a, tol_b) = (2.0 * FOLLOW_NEAR * a.hw, 2.0 * FOLLOW_NEAR * b.hw);
-        let mut through_a = false;
+        let tol = 2.0 * FOLLOW_NEAR * a.hw;
+        let hl = heading.0.hypot(heading.1);
         // At the frame's own pixel size, which the max coefficient suits: lines show where
         // there are a few stars per hundred pixels. A wider patch if a small one doesn't
         // hold enough stars to show the line.
@@ -330,42 +336,141 @@ impl VideoProject {
             let px = 2.0 * r / (w - 1) as f64;
             let view = (a.cr - r, a.cr + r, a.ci - r, a.ci + r);
             let lines = find_lines(&stars_of(&render), view, px, 0.75, 3.0, 8, 24);
-            if let Some(p) = path_between(&lines, (a.cr, a.ci), tol_a, (b.cr, b.ci), tol_b) {
-                return Ok(p);
+            // (score, line, sample, which way): near, and heading the way asked
+            let mut best: Option<(f64, usize, usize, bool)> = None;
+            for (n, l) in lines.iter().enumerate() {
+                let Some((k, d)) = l.nearest_sample((a.cr, a.ci)) else { continue };
+                if d > tol {
+                    continue;
+                }
+                let h = l.heading(k);
+                let cos = if hl > 0.0 { (h.0 * heading.0 + h.1 * heading.1) / (h.0.hypot(h.1) * hl).max(f64::MIN_POSITIVE) } else { 1.0 };
+                for (up, c) in [(true, cos), (false, -cos)] {
+                    let score = c - 2.0 * d / tol;
+                    if best.is_none_or(|b| score > b.0) {
+                        best = Some((score, n, k, up));
+                    }
+                }
             }
-            through_a |= lines.iter().any(|l| l.nearest((a.cr, a.ci)).1 <= tol_a);
+            if let Some((_, n, k, up)) = best {
+                return lines[n].stretch(k, up, length).ok_or_else(|| format!("The line of stars at waypoint {} can't be followed from there", i + 1));
+            }
         }
-        Err(if through_a {
-            format!("The lines of stars at waypoint {} don't pass near waypoint {}", i + 1, i + 2)
-        } else {
-            format!("No line of stars passes through waypoint {} (put it on one: in the explorer, 📐 Lines, then right-click → Centre on the line here)", i + 1)
-        })
+        Err(format!("No line of stars passes through waypoint {} (put it on one: in the explorer, 📐 Lines, then right-click → Centre on the line here)", i + 1))
     }
 
-    /// Makes segment i follow `line` (from `find_follow`), moving both waypoints exactly
-    /// onto its ends; or, with None, go straight again. Returns the status message.
+    /// Segment i's length in seconds.
+    pub fn seconds(&self, i: usize) -> f64 {
+        self.frames.path.steps(i) as f64 / self.output.fps.max(1) as f64
+    }
+
+    /// How far along a line (on the plane) a pan from waypoint i goes in `seconds`, at
+    /// segment i's speed and waypoint i's half-width.
+    pub fn line_length(&self, i: usize, seconds: f64) -> f64 {
+        let p = &self.frames.path;
+        let steps = (seconds * self.output.fps.max(1) as f64).round().max(1.0);
+        // (half a frame short: the segment takes the whole number of frames above, so it
+        // comes out as asked whatever the rounding)
+        (steps - 0.5) * p.pan_speed(i) * 2.0 * p.stops[i].hw
+    }
+
+    /// Makes segment i, which follows a line, `seconds` long at its speed: waypoint i + 1
+    /// moves along the line to where that ends. False (and nothing changed) if it can't.
+    pub fn set_line_seconds(&mut self, i: usize, seconds: f64) -> bool {
+        let length = self.line_length(i, seconds);
+        match self.frames.path.follows(i).and_then(|l| l.with_length(length)) {
+            Some(l) => {
+                self.set_follow(i, Some(l));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Makes segment i follow `line` (from `find_follow`): waypoint i moves exactly onto
+    /// its start (unless the line before placed it), and waypoint i + 1 is where it ends,
+    /// at waypoint i's half-width (the video pans along the line without zooming). With
+    /// None, it goes straight again. Returns the status message.
     pub fn set_follow(&mut self, i: usize, line: Option<LocusPath>) -> String {
         self.fix_segments();
         if i + 1 >= self.len() {
             return String::new();
         }
+        let placed = self.placed_by_line(i);
         let p = &mut self.frames.path;
         let Some(l) = line else {
             p.line[i] = None;
             return format!("The pan from waypoint {} to {} goes straight", i + 1, i + 2);
         };
-        for (j, z) in [(i, l.start()), (i + 1, l.end())] {
-            p.stops[j] = View { cr: z.0, ci: z.1, ..p.stops[j] };
+        let ((a, b), (c, d)) = (l.start(), l.end());
+        let hw = p.stops[i].hw;
+        if !placed {
+            p.stops[i] = View { cr: a, ci: b, hw };
         }
-        let msg = format!(
-            "The pan from waypoint {} to {} follows a line of stars (step {}, {} of its own stars on the way); both moved onto it",
-            i + 1,
-            i + 2,
-            poly_text(&l.pencil.q),
-            l.beads()
-        );
+        p.stops[i + 1] = View { cr: c, ci: d, hw };
+        let msg = format!("The pan from waypoint {} follows a line of stars (the roots of {})", i + 1, l.pencil.text());
         p.line[i] = Some(l);
         msg
+    }
+
+    /// Whether waypoint i is placed by the line the pan to it follows.
+    pub fn placed_by_line(&self, i: usize) -> bool {
+        i > 0 && self.frames.path.follows(i - 1).is_some()
+    }
+
+    /// Makes segment i carry on along the line segment i − 1 follows, the same way, for
+    /// `seconds`. False (and nothing changed) if segment i − 1 follows no line or it
+    /// can't be followed further.
+    pub fn continue_line(&mut self, i: usize, seconds: f64) -> bool {
+        let length = self.line_length(i, seconds);
+        match i.checked_sub(1).and_then(|j| self.frames.path.follows(j)).and_then(|l| l.continued(length)) {
+            Some(l) => {
+                self.set_follow(i, Some(l));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Puts the waypoints back at the ends of the lines followed, after an edit. A run of
+    /// segments following lines is one line carried on: each after the first starts where
+    /// the one before ends. `before` is each segment's length in seconds before the edit,
+    /// which each keeps. Returns the first segment whose start (the start of a run) has
+    /// moved off its line, which needs `find_follow` from there, and notes on any that
+    /// had to go straight.
+    pub fn tidy_lines(&mut self, before: &[f64]) -> (Option<usize>, Vec<String>) {
+        self.fix_segments();
+        let mut notes = Vec::new();
+        for i in 0..self.len().saturating_sub(1) {
+            let Some(l) = self.frames.path.follows(i).cloned() else { continue };
+            let a = self.frames.path.stops[i];
+            let secs = before.get(i).copied().unwrap_or_else(|| self.seconds(i));
+            // (allowing for rounding: the same root, found twice)
+            let tol = 1e-9 * a.hw + 1e-14 * a.cr.hypot(a.ci);
+            match i.checked_sub(1).and_then(|j| self.frames.path.follows(j)).cloned() {
+                Some(prev) => {
+                    if !prev.carries_on(&l, tol) {
+                        if !self.continue_line(i, secs) {
+                            self.set_follow(i, None);
+                            notes.push(format!("The line can't be followed on from waypoint {}: the pan from it goes straight", i + 1));
+                        }
+                        continue;
+                    }
+                }
+                None => {
+                    let s = l.start();
+                    if (a.cr - s.0).hypot(a.ci - s.1) > tol {
+                        return (Some(i), notes);
+                    }
+                }
+            }
+            let (b, e) = (self.frames.path.stops[i + 1], l.end());
+            if (b.hw != a.hw || (b.cr - e.0).hypot(b.ci - e.1) > tol) && !self.set_line_seconds(i, secs) {
+                self.set_follow(i, None);
+                notes.push(format!("The line can't be followed on from waypoint {}: the pan from it goes straight", i + 1));
+            }
+        }
+        (None, notes)
     }
 
     /// How far waypoint j is from the ends of the lines it starts or ends a segment on,
@@ -759,12 +864,61 @@ mod tests {
         ];
         let mut p = VideoProject::new("field line", stops, 4, Coefs::ints(m), 4.0, Style::default(), "C:\\videos");
         p.frames.maxes = vec![m, m];
-        let path = p.find_follow(0, 4, &AtomicBool::new(false)).unwrap();
+        // from the start, heading towards the finish, for as long as the straight pan took
+        let (s0, s1) = (p.frames.path.stops[0], p.frames.path.stops[1]);
+        let length = p.line_length(0, p.seconds(0));
+        let path = p.find_follow(0, (s1.cr - s0.cr, s1.ci - s0.ci), length, 4, &AtomicBool::new(false)).unwrap();
+        assert!((path.length() - length).abs() < 1e-3 * length, "{} {length}", path.length());
+        assert!((path.start().0 - a.0).hypot(path.start().1 - a.1) < 0.25 * hw);
         let msg = p.set_follow(0, Some(path.clone()));
         assert!(msg.contains("follows a line of stars"), "{msg}");
         assert_eq!(p.frames.path.stops[0].cr, path.start().0);
         assert_eq!(p.frames.path.stops[1].ci, path.end().1);
         assert_eq!(p.off_line(0), 0.0);
+        // the finish heads the way of the old one
+        let (e, f) = (p.frames.path.stops[1], path.start());
+        assert!((e.cr - f.0) * (b.0 - a.0) + (e.ci - f.1) * (b.1 - a.1) > 0.0);
+        // as long as asked: the finish moves along the line, at the start's half-width
+        let mut q = p.clone();
+        assert!(q.set_line_seconds(0, 2.0));
+        assert_eq!(q.frames.path.steps(0), 2 * q.output.fps as usize);
+        assert_eq!(q.frames.path.stops[1].hw, q.frames.path.stops[0].hw);
+        assert_eq!(q.frames.path.stops[0], p.frames.path.stops[0]);
+        let l = q.frames.path.follows(0).unwrap();
+        assert_eq!((q.frames.path.stops[1].cr, q.frames.path.stops[1].ci), l.end());
+        // Waypoints inserted along it (to see where the video goes): the halves are one
+        // line carried on, and putting the waypoints back on the lines changes nothing (it
+        // used to move the middle one back and forth for ever).
+        let seconds = |p: &VideoProject| (0..p.len() - 1).map(|j| p.seconds(j)).collect::<Vec<f64>>();
+        assert_eq!(q.insert_halfway(0), 1);
+        let settled = q.clone();
+        assert_eq!(q.tidy_lines(&seconds(&q)), (None, vec![]));
+        assert_eq!(q, settled);
+        let (h0, h1) = (q.frames.path.follows(0).unwrap(), q.frames.path.follows(1).unwrap());
+        assert!(h0.carries_on(h1, 1e-12));
+        assert_eq!((q.frames.path.stops[1].cr, q.frames.path.stops[1].ci), h0.end());
+        // lengthening the first half moves the middle waypoint along, and the second half
+        // carries on from it, keeping its own length
+        let before = seconds(&q);
+        assert!(q.set_line_seconds(0, 3.0));
+        assert_eq!(q.tidy_lines(&before), (None, vec![]));
+        assert_eq!(q.frames.path.steps(0), 3 * q.output.fps as usize);
+        assert_eq!(q.seconds(1), before[1]);
+        let (h0, h1) = (q.frames.path.follows(0).unwrap(), q.frames.path.follows(1).unwrap());
+        assert!(h0.carries_on(h1, 1e-12));
+        let end = q.frames.path.stops[2];
+        assert_eq!((end.cr, end.ci), h1.end());
+        let settled = q.clone();
+        assert_eq!(q.tidy_lines(&seconds(&q)), (None, vec![]));
+        assert_eq!(q, settled);
+        // ticking follow line after the end of a line carries it on, without a render
+        q.add_after(2, "on", View { cr: end.cr + 3.0 * hw, ..end });
+        assert!(q.continue_line(2, 1.0));
+        assert!(q.frames.path.follows(1).unwrap().carries_on(q.frames.path.follows(2).unwrap(), 1e-12));
+        assert_eq!(q.frames.path.steps(2), q.output.fps as usize);
+        // moving the start of the run: it has to look for the line again from there
+        q.frames.path.stops[0].cr += 0.01 * hw;
+        assert_eq!(q.tidy_lines(&seconds(&q)).0, Some(0));
         // every frame's centre is on the line
         for k in 0..p.frames.count() {
             let v = p.frames.path.view(k);
@@ -791,7 +945,7 @@ mod tests {
         p.set_follow(0, None);
         assert_eq!(p.frames.path.follows(0), None);
         p.frames.path.stops[0] = View { cr: beta.0, ci: beta.1 + 2e-6, hw: 2e-6 };
-        assert!(p.find_follow(0, 4, &AtomicBool::new(false)).is_err());
+        assert!(p.find_follow(0, (1.0, 0.0), 1e-6, 4, &AtomicBool::new(false)).is_err());
     }
 
     /// Waypoint edits keep the parallel lists in step.

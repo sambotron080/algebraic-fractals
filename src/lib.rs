@@ -8,6 +8,7 @@ pub mod density;
 pub mod engine;
 pub mod icon;
 pub mod lines;
+pub mod mirrors;
 pub mod numberline;
 pub mod png;
 pub mod saved;

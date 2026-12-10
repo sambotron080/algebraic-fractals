@@ -1,24 +1,28 @@
-//! The lines of stars: strings of beads.
+//! The lines of stars: planes of polynomials.
 //!
-//! An arithmetic progression of polynomials p, p + q, p + 2q, ... puts a star at the
-//! root of each member, and as t runs over the real numbers the roots of p + t·q move
-//! along smooth curves, the *root locus* {z : p(z)/q(z) is real}. So the stars of a
-//! progression are beads on a curve. A step q with small coefficients lets many members
-//! fit within the max coefficient, and the beads show as a line; other progressions
-//! with the same step (or nearly the same curve) add more beads to it.
+//! Take two polynomials p and q. Every real combination a·p + b·q has its roots on one
+//! curve, the *root locus* {z : p(z)/q(z) is real}, and so does every integer one: each
+//! integer polynomial in the plane spanned by p and q puts a star on the curve. The
+//! smaller its coefficients, the brighter the star, so the curve shows as a line of
+//! stars when the plane holds many small polynomials. Along the line the stars come in
+//! the order of the fractions b/a (as the rationals do on the real line, wrapped round),
+//! and the step from one star to the next changes at every bright one; zooming in shows
+//! ever more of them between.
 //!
 //! Around a flower (a quadratic number β, a root of a quadratic f) the stars are about
 //! β − λ/μ, where μ = f'(β)·s(β) runs over a lattice as p = f·s + r. A row of that
-//! lattice is a progression whose step is f·s_v, and its curve is a circle through β,
-//! tangent there to a direction set by the row: each family of rows gives circles all
-//! touching at β, like the field lines of a magnet. Palindromic steps put the beads on
-//! the unit circle (p/q is real there when both read the same backwards).
+//! lattice is a progression p, p + f·s_v, p + 2f·s_v, ...: a plane, whose curve is a
+//! circle through β, tangent there to a direction set by the row. Each family of rows
+//! gives circles all touching at β, like the field lines of a magnet. Palindromic planes
+//! put their stars on the unit circle (p/q is real there when both read the same
+//! backwards).
 //!
-//! Rather than predict which progressions show, `find_lines` finds them among the
-//! stars of a render (`stars_of`): steps that link many neighbouring stars
-//! (`find_families`), each traced right across the view, kept if far more stars lie on
-//! it than would by chance. `path_between` picks one through two points for a video to
-//! follow (`LocusPath`).
+//! Rather than predict which planes show, `find_lines` finds them among the stars of a
+//! render (`stars_of`): the planes that many pairs of neighbouring stars span, each
+//! traced right across the view (by the angle θ of cos θ·p + sin θ·q, which passes
+//! through every star of the plane), kept if far more stars lie on it than would by
+//! chance. `FoundLine::stretch` gives a stretch of one for a video to follow
+//! (`LocusPath`).
 
 fn gcd(mut a: i64, mut b: i64) -> i64 {
     while b != 0 {
@@ -27,7 +31,7 @@ fn gcd(mut a: i64, mut b: i64) -> i64 {
     a.abs()
 }
 
-// ---------------------------------------------------------------- strings of beads
+// ---------------------------------------------------------------- complex arithmetic
 
 type C = (f64, f64);
 
@@ -72,6 +76,8 @@ fn newton(c: &[f64], mut z: C) -> Option<C> {
     let (v, d) = eval(c, z);
     (cabs(cdiv(v, d)) <= 1e-12 * cabs(z).max(1e-300)).then_some(z)
 }
+
+// ---------------------------------------------------------------- polynomials
 
 fn gcd_all(v: &[i64]) -> i64 {
     v.iter().fold(0, |g, &x| gcd(g, x))
@@ -129,11 +135,71 @@ pub fn poly_text(c: &[i64]) -> String {
     }
 }
 
-/// An arithmetic progression of polynomials p, p + q, p + 2q, ... As t runs over the
-/// real numbers, the roots of p + t·q move along curves (the root locus, where
-/// p(z)/q(z) is real), and at every whole t there is a star: a string of beads. When q
-/// has small coefficients, many members fit within the max coefficient, and the beads
-/// show as a line.
+// ---------------------------------------------------------------- planes
+
+/// A plane of polynomials: all the real combinations a·p + b·q of two of them. Every
+/// member's roots lie on one curve, {z : p(z)/q(z) is real}, whichever two members span
+/// it, so a plane is a line of stars, and the stars on it are the integer polynomials in
+/// it. Kept as its Plücker coordinates (the 2×2 minors p_i·q_j − p_j·q_i, i < j, with no
+/// common factor and the first nonzero one positive), which are the same for any two
+/// members that span it.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Plane {
+    n: usize,
+    w: Vec<i128>,
+}
+
+impl Plane {
+    /// The plane through p and q (None if one is a multiple of the other).
+    pub fn of(p: &[i64], q: &[i64]) -> Option<Plane> {
+        let n = p.len().max(q.len());
+        let (g, h) = (|k: usize| *p.get(k).unwrap_or(&0) as i128, |k: usize| *q.get(k).unwrap_or(&0) as i128);
+        let mut w = Vec::with_capacity(n * n.saturating_sub(1) / 2);
+        for i in 0..n {
+            for j in i + 1..n {
+                w.push(g(i) * h(j) - g(j) * h(i));
+            }
+        }
+        let gc = w.iter().fold(0i128, |a, &b| {
+            let (mut a, mut b) = (a.abs(), b.abs());
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            a
+        });
+        if gc == 0 {
+            return None;
+        }
+        let s = if w.iter().find(|&&x| x != 0).is_some_and(|&x| x < 0) { -gc } else { gc };
+        w.iter_mut().for_each(|x| *x /= s);
+        Some(Plane { n, w })
+    }
+
+    /// Whether r is in the plane: every 3×3 minor of (p, q, r) is 0.
+    pub fn has(&self, r: &[i64]) -> bool {
+        if r.len() > self.n && r[self.n..].iter().any(|&c| c != 0) {
+            return false;
+        }
+        let idx = |i: usize, j: usize| i * (2 * self.n - i - 1) / 2 + (j - i - 1);
+        let c = |k: usize| *r.get(k).unwrap_or(&0) as i128;
+        for i in 0..self.n {
+            for j in i + 1..self.n {
+                for k in j + 1..self.n {
+                    if self.w[idx(i, j)] * c(k) - self.w[idx(i, k)] * c(j) + self.w[idx(j, k)] * c(i) != 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Two polynomials spanning a plane, as the curve's stars are its integer members. As θ
+/// runs over the real numbers, the roots of cos θ·p + sin θ·q move along the curve (the
+/// root locus, where p(z)/q(z) is real), passing through the root of every member: of
+/// a·p + b·q where tan θ = b/a. After θ has gone round by π the polynomial is the same
+/// again (times −1), so the curve closes up.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Pencil {
     pub p: Vec<i64>,
@@ -141,66 +207,133 @@ pub struct Pencil {
 }
 
 impl Pencil {
-    /// The coefficients of p + t·q.
-    pub fn at(&self, t: f64) -> Vec<f64> {
-        let n = self.p.len().max(self.q.len());
-        (0..n).map(|k| *self.p.get(k).unwrap_or(&0) as f64 + t * *self.q.get(k).unwrap_or(&0) as f64).collect()
+    /// The coefficients of cos θ·p + sin θ·q.
+    pub fn at(&self, a: f64) -> Vec<f64> {
+        self.mix(a.cos(), a.sin())
     }
 
-    /// The member at whole number j, p + j·q.
+    fn mix(&self, c: f64, s: f64) -> Vec<f64> {
+        let n = self.p.len().max(self.q.len());
+        (0..n).map(|k| c * *self.p.get(k).unwrap_or(&0) as f64 + s * *self.q.get(k).unwrap_or(&0) as f64).collect()
+    }
+
+    /// The member p + j·q.
     pub fn member(&self, j: i64) -> Vec<i64> {
         let n = self.p.len().max(self.q.len());
         (0..n).map(|k| self.p.get(k).unwrap_or(&0) + j * self.q.get(k).unwrap_or(&0)).collect()
     }
 
-    /// The root of p + t·q near `z`.
-    pub fn root(&self, t: f64, z: (f64, f64)) -> Option<(f64, f64)> {
-        newton(&self.at(t), z)
+    /// The root of cos θ·p + sin θ·q near `z`.
+    pub fn root(&self, a: f64, z: (f64, f64)) -> Option<(f64, f64)> {
+        newton(&self.at(a), z)
     }
 
-    /// Follows the root that is at `z0` when t = t0 until t = t1: (t, z) samples, at
+    /// Which way the root at z (when the angle is θ) moves as θ rises: dz/dθ.
+    pub fn tangent(&self, a: f64, z: (f64, f64)) -> (f64, f64) {
+        let (_, d) = eval(&self.at(a), z);
+        let (g, _) = eval(&self.mix(-a.sin(), a.cos()), z);
+        cdiv((-g.0, -g.1), d)
+    }
+
+    /// The angle θ at which cos θ·p + sin θ·q is a multiple of r (r in the plane).
+    pub fn angle_of(&self, r: &[i64]) -> f64 {
+        let g = |v: &[i64], k: usize| *v.get(k).unwrap_or(&0) as i128;
+        let n = self.p.len().max(self.q.len()).max(r.len());
+        let (mut best, mut ij) = (0i128, (0, 1));
+        for i in 0..n {
+            for j in i + 1..n {
+                let w = g(&self.p, i) * g(&self.q, j) - g(&self.p, j) * g(&self.q, i);
+                if w.abs() > best.abs() {
+                    (best, ij) = (w, (i, j));
+                }
+            }
+        }
+        let (i, j) = ij;
+        let a = (g(r, i) * g(&self.q, j) - g(r, j) * g(&self.q, i)) as f64;
+        let b = (g(&self.p, i) * g(r, j) - g(&self.p, j) * g(r, i)) as f64;
+        b.atan2(a)
+    }
+
+    /// The plane the two span.
+    pub fn plane(&self) -> Option<Plane> {
+        Plane::of(&self.p, &self.q)
+    }
+
+    /// The two smallest polynomials (by the sum of squares of the coefficients) of the
+    /// lattice that u and v span: the same plane, described by its simplest members.
+    pub fn reduced(u: &[i64], v: &[i64]) -> Pencil {
+        let n = u.len().max(v.len());
+        let mut a: Vec<i128> = (0..n).map(|k| *u.get(k).unwrap_or(&0) as i128).collect();
+        let mut b: Vec<i128> = (0..n).map(|k| *v.get(k).unwrap_or(&0) as i128).collect();
+        let dot = |x: &[i128], y: &[i128]| x.iter().zip(y).map(|(p, q)| p * q).sum::<i128>();
+        for _ in 0..200 {
+            if dot(&a, &a) > dot(&b, &b) {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let aa = dot(&a, &a);
+            if aa == 0 {
+                break;
+            }
+            let m = (2 * dot(&a, &b) + aa).div_euclid(2 * aa);
+            if m == 0 {
+                break;
+            }
+            b.iter_mut().zip(&a).for_each(|(y, x)| *y -= m * x);
+        }
+        let back = |x: &[i128]| -> Vec<i64> {
+            let mut v: Vec<i64> = x.iter().map(|&c| c as i64).collect();
+            while v.len() > 1 && *v.last().unwrap() == 0 {
+                v.pop();
+            }
+            normal(&v)
+        };
+        Pencil { p: back(&a), q: back(&b) }
+    }
+
+    /// For the status line: "a·(p) + b·(q)".
+    pub fn text(&self) -> String {
+        format!("a·({}) + b·({})", poly_text(&self.p), poly_text(&self.q))
+    }
+
+    /// Follows the root that is at `z0` when θ = a0 until θ = a1: (θ, z) samples, at
     /// most `step` apart in z. None if the root can't be followed (it meets another).
-    pub fn trace(&self, t0: f64, t1: f64, z0: (f64, f64), step: f64) -> Option<Vec<(f64, (f64, f64))>> {
-        let (pts, whole) = self.walk(t0, t1, z0, step, &|_| false);
+    pub fn trace(&self, a0: f64, a1: f64, z0: (f64, f64), step: f64) -> Option<Vec<(f64, (f64, f64))>> {
+        let (pts, whole) = self.walk(a0, a1, z0, step, &mut |_, _| false);
         whole.then_some(pts)
     }
 
-    /// Like `trace`, but stops (keeping what it has) where `stop(z)` is true, or where
-    /// the root can't be followed. Returns the samples and whether it reached t1.
-    pub fn walk(&self, t0: f64, t1: f64, z0: (f64, f64), step: f64, stop: &dyn Fn((f64, f64)) -> bool) -> (Vec<(f64, (f64, f64))>, bool) {
-        let Some(mut z) = self.root(t0, z0) else { return (Vec::new(), false) };
-        let mut t = t0;
-        let mut out = vec![(t, z)];
-        let dir = if t1 >= t0 { 1.0 } else { -1.0 };
-        let mut h = (t1 - t0).abs().min(0.25) * dir;
+    /// Like `trace`, but stops (keeping what it has) where `stop(θ, z)` is true, or where
+    /// the root can't be followed. Returns the samples and whether it reached a1.
+    pub fn walk(&self, a0: f64, a1: f64, z0: (f64, f64), step: f64, stop: &mut dyn FnMut(f64, (f64, f64)) -> bool) -> (Vec<(f64, (f64, f64))>, bool) {
+        let Some(mut z) = self.root(a0, z0) else { return (Vec::new(), false) };
+        let mut a = a0;
+        let mut out = vec![(a, z)];
+        let dir = if a1 >= a0 { 1.0 } else { -1.0 };
+        let mut h = (a1 - a0).abs().min(0.05) * dir;
         let mut guard = 0;
-        while (t1 - t) * dir > 0.0 {
+        while (a1 - a) * dir > 0.0 {
             guard += 1;
-            if guard > 200_000 || stop(z) {
+            if guard > 400_000 || stop(a, z) {
                 return (out, false);
             }
-            let tn = if (t + h - t1) * dir > 0.0 { t1 } else { t + h };
-            // predict along the tangent dz/dt = -q(z)/f'(z), then correct
-            let f = self.at(t);
-            let (_, d) = eval(&f, z);
-            let qc: Vec<f64> = self.q.iter().map(|&c| c as f64).collect();
-            let (qv, _) = eval(&qc, z);
-            let dzdt = cdiv((-qv.0, -qv.1), d);
-            let pred = (z.0 + dzdt.0 * (tn - t), z.1 + dzdt.1 * (tn - t));
-            let ok = newton(&self.at(tn), pred).filter(|&zn| {
+            let an = if (a + h - a1) * dir > 0.0 { a1 } else { a + h };
+            // predict along the tangent, then correct
+            let dz = self.tangent(a, z);
+            let pred = (z.0 + dz.0 * (an - a), z.1 + dz.1 * (an - a));
+            let ok = newton(&self.at(an), pred).filter(|&zn| {
                 let moved = cabs((zn.0 - z.0, zn.1 - z.1));
                 let fix = cabs((zn.0 - pred.0, zn.1 - pred.1));
                 moved <= step && fix <= 0.2 * moved + 64.0 * f64::EPSILON * cabs(zn).max(1e-300)
             });
             match ok {
                 Some(zn) => {
-                    (t, z) = (tn, zn);
-                    out.push((t, z));
-                    h *= 1.5;
+                    (a, z) = (an, zn);
+                    out.push((a, z));
+                    h = (h * 1.5).clamp(-0.25, 0.25);
                 }
                 None => {
-                    h = (tn - t) / 2.0;
-                    if h.abs() < 1e-9 * (1.0 + t.abs()) {
+                    h = (an - a) / 2.0;
+                    if h.abs() < 1e-15 * (1.0 + a.abs()) {
                         return (out, false);
                     }
                 }
@@ -210,8 +343,10 @@ impl Pencil {
     }
 }
 
-/// A line of stars found in a render: the root locus of `pencil` through the view,
-/// sampled at `points` (t, z), with `stars` stars of the render lying on it, `excess`
+// ---------------------------------------------------------------- finding the lines
+
+/// A line of stars found in a render: the curve of `pencil`'s plane through the view,
+/// sampled at `points` (θ, z), with `stars` stars of the render lying on it, `excess`
 /// times as many as lie that close by chance there. The stars drift slowly off the curve
 /// (a strand is a bundle of nearly identical curves): `drawn` follows them, point for
 /// point beside `points`. `parts` are the stretches with stars on them (index ranges into
@@ -224,6 +359,10 @@ pub struct FoundLine {
     pub stars: usize,
     pub excess: f64,
     pub parts: Vec<(usize, usize)>,
+    /// for a predicted line (see `crate::mirrors`), its equation, and how simple it is
+    /// (the smaller the simpler); None and 0 for a line found in a render
+    pub label: Option<String>,
+    pub height: i64,
 }
 
 /// Stars further from a line than this many pixels (and within twice it) measure the
@@ -235,12 +374,95 @@ const GAP: f64 = 24.0;
 const GAP_TIMES: f64 = 4.0;
 /// How far (pixels) a line may shift sideways off its curve to follow its stars.
 const TRACK: f64 = 4.0;
+/// A curve that leaves the view and comes back in is traced again from a star there, up
+/// to this many pieces in all.
+const PIECES: usize = 6;
+/// The planes tried: those that at least MIN_PAIRED stars span with a near neighbour,
+/// at most CANDIDATES of them.
+const MIN_PAIRED: usize = 4;
+const CANDIDATES: usize = 400;
 
-/// The lines of stars in a render's `stars` (see `stars_of`): the root loci of the
-/// strongest strings of beads, traced right across the view (x0..x1, y0..y1, pixel size
-/// `px`). Each counts the stars within `near` pixels of it, and is kept if that's at
-/// least `min_excess` times as many as lie as close by chance (judged from the stars 3–6
-/// px either side). Then the lines with the most stars, each star counted for one line
+/// Traces the curve of `pencil` through the view (x0..x1, y0..y1, pixel size `px`) from
+/// seeds (θ, z) on it: from the first both ways until it leaves the view (or comes back
+/// round to the seed: a closed curve), then again from any seed the pieces so far missed
+/// (the curve came back into the view there), up to PIECES pieces. Returns the samples
+/// (θ, z), at most half a pixel apart, and the pieces as (first, seed, last) indices.
+fn trace_pieces(pencil: &Pencil, seeds: impl Iterator<Item = (f64, (f64, f64))>, view: (f64, f64, f64, f64), px: f64) -> (Vec<(f64, (f64, f64))>, Vec<(usize, usize, usize)>) {
+    use std::collections::HashSet;
+    let (x0, x1, y0, y1) = view;
+    let cell = 2.0 * BESIDE * px;
+    let key = |z: (f64, f64)| (((z.0 - x0) / cell).floor() as i64, ((z.1 - y0) / cell).floor() as i64);
+    let margin = 0.02 * (x1 - x0).max(y1 - y0);
+    let outside = move |z: (f64, f64)| z.0 < x0 - margin || z.0 > x1 + margin || z.1 < y0 - margin || z.1 > y1 + margin;
+    let step = px / 2.0;
+    let span = 2.0 * std::f64::consts::PI * pencil.p.len().max(pencil.q.len()).max(2) as f64;
+    let mut pts: Vec<(f64, (f64, f64))> = Vec::new();
+    let mut pieces: Vec<(usize, usize, usize)> = Vec::new();
+    let mut covered: HashSet<(i64, i64)> = HashSet::new();
+    for (am, zm) in seeds {
+        if pieces.len() >= PIECES {
+            break;
+        }
+        let (cx, cy) = key(zm);
+        if (-1..=1).any(|dx| (-1..=1).any(|dy| covered.contains(&(cx + dx, cy + dy)))) {
+            continue;
+        }
+        let Some(zs) = pencil.root(am, zm) else { continue };
+        let (mut went, mut last, mut closed) = (0.0, zs, false);
+        let mut ahead = |_: f64, z: (f64, f64)| {
+            went += cabs((z.0 - last.0, z.1 - last.1));
+            last = z;
+            if went > 8.0 * step && cabs((z.0 - zs.0, z.1 - zs.1)) <= step {
+                closed = true;
+            }
+            closed || outside(z)
+        };
+        let (fwd, _) = pencil.walk(am, am + span, zs, step, &mut ahead);
+        let mut back = if closed { vec![(am, zs)] } else { pencil.walk(am, am - span, zs, step, &mut |_, z| outside(z)).0 };
+        if fwd.is_empty() || back.is_empty() {
+            continue;
+        }
+        back.reverse();
+        let first = pts.len();
+        let seed = first + back.len() - 1;
+        pts.extend(back);
+        pts.extend(fwd.into_iter().skip(1));
+        if pts.len() - first < 2 {
+            pts.truncate(first);
+            continue;
+        }
+        for &(_, z) in &pts[first..] {
+            covered.insert(key(z));
+        }
+        pieces.push((first, seed, pts.len() - 1));
+    }
+    (pts, pieces)
+}
+
+/// The curve of `pencil` through the view (x0..x1, y0..y1, pixel size `px`), traced from
+/// points on it, as a line drawn wherever it is in the view (with no stars counted).
+/// None if it can't be traced from any of them.
+pub fn traced(pencil: Pencil, points: &[(f64, f64)], view: (f64, f64, f64, f64), px: f64) -> Option<FoundLine> {
+    let (pf, qf): (Vec<f64>, Vec<f64>) = (pencil.p.iter().map(|&c| c as f64).collect(), pencil.q.iter().map(|&c| c as f64).collect());
+    // on the curve p/q is real, and cos θ·p + sin θ·q = 0 where tan θ = −p/q
+    let seeds = points.iter().map(|&z| {
+        let r = cdiv(eval(&pf, z).0, eval(&qf, z).0);
+        ((-r.0).atan(), z)
+    });
+    let (pts, pieces) = trace_pieces(&pencil, seeds, view, px);
+    if pieces.is_empty() {
+        return None;
+    }
+    let drawn = pts.iter().map(|p| p.1).collect();
+    let parts = pieces.iter().map(|&(a, _, b)| (a, b)).collect();
+    Some(FoundLine { pencil, points: pts, drawn, stars: 0, excess: 0.0, parts, label: None, height: 0 })
+}
+
+/// The lines of stars in a render's `stars` (see `stars_of`): the curves of the planes
+/// with the most stars, traced right across the view (x0..x1, y0..y1, pixel size `px`).
+/// Each counts the stars within `near` pixels of it, and is kept if that's at least
+/// `min_excess` times as many as lie as close by chance (judged from the stars 3–6 px
+/// either side). Then the lines with the most stars, each star counted for one line
 /// only: at most `limit` lines, of at least `min_stars`.
 pub fn find_lines(
     stars: &[(Vec<i64>, (f64, f64))],
@@ -253,14 +475,7 @@ pub fn find_lines(
 ) -> Vec<FoundLine> {
     use std::collections::{HashMap, HashSet};
     let (x0, x1, y0, y1) = view;
-    let families = find_families(stars, 4, 12);
-    // the candidates: the longest chains of each of the strongest families
-    let mut chains: Vec<&Chain> = Vec::new();
-    for f in &families {
-        let mut c: Vec<&Chain> = f.chains.iter().collect();
-        c.sort_by(|a, b| b.js.len().cmp(&a.js.len()));
-        chains.extend(c.into_iter().take(80));
-    }
+    let planes = find_planes(stars, MIN_PAIRED, CANDIDATES);
     // stars on a grid of cells as wide as the band beside the line
     let cell = 2.0 * BESIDE * px;
     let key = |z: (f64, f64)| (((z.0 - x0) / cell).floor() as i64, ((z.1 - y0) / cell).floor() as i64);
@@ -268,83 +483,78 @@ pub fn find_lines(
     for (i, (_, z)) in stars.iter().enumerate() {
         grid.entry(key(*z)).or_default().push(i);
     }
-    let margin = 0.02 * (x1 - x0).max(y1 - y0);
-    let outside = move |z: (f64, f64)| z.0 < x0 - margin || z.0 > x1 + margin || z.1 < y0 - margin || z.1 > y1 + margin;
-    let step = px / 2.0;
+    let size = ((x1 - x0).max(y1 - y0) / px).max(1.0);
     let mut cands: Vec<(FoundLine, Vec<usize>)> = Vec::new();
-    let mut seen_pencils: HashSet<Pencil> = HashSet::new();
-    for c in chains {
-        if !seen_pencils.insert(c.pencil.clone()) {
+    for (pencil, members) in planes {
+        // the curve, from the plane's stars
+        let seeds = members.iter().map(|&m| (pencil.angle_of(&stars[m].0), stars[m].1));
+        let (pts, pieces) = trace_pieces(&pencil, seeds, view, px);
+        if pieces.is_empty() {
             continue;
         }
-        let mid = c.js.len() / 2;
-        let (tm, zm) = (c.js[mid] as f64, c.roots[mid]);
-        let (mut back, _) = c.pencil.walk(tm, tm - 1e6, zm, step, &outside);
-        let (fwd, _) = c.pencil.walk(tm, tm + 1e6, zm, step, &outside);
-        back.reverse();
-        if back.is_empty() {
-            continue;
-        }
-        let seed = back.len() - 1; // where the walk started, at the chain's middle star
-        back.extend(fwd.into_iter().skip(1));
-        if back.len() < 2 {
-            continue;
-        }
-        // distance along the curve (in pixels) at each sample
-        let mut along = Vec::with_capacity(back.len());
-        let mut s = 0.0;
-        for (k, p) in back.iter().enumerate() {
-            if k > 0 {
-                s += cabs((p.1 .0 - back[k - 1].1 .0, p.1 .1 - back[k - 1].1 .1)) / px;
+        // distance along the curve (in pixels) at each sample; the pieces far apart
+        let mut along = Vec::with_capacity(pts.len());
+        for &(first, _, last) in &pieces {
+            let mut s = along.last().map_or(0.0, |&v: &f64| v + 1e9);
+            for k in first..=last {
+                if k > first {
+                    s += cabs((pts[k].1 .0 - pts[k - 1].1 .0, pts[k].1 .1 - pts[k - 1].1 .1)) / px;
+                }
+                along.push(s);
             }
-            along.push(s);
         }
         // each nearby star: how far along the curve, and how far to its left (pixels)
         let reach = TRACK + 2.0 * BESIDE;
         let mut near_stars: HashMap<usize, (f64, f64)> = HashMap::new();
-        for (k, w) in back.windows(2).enumerate() {
-            let (a, b) = (w[0].1, w[1].1);
-            let (sx, sy) = (b.0 - a.0, b.1 - a.1);
-            let l2 = sx * sx + sy * sy;
-            if l2 == 0.0 {
-                continue;
-            }
-            let (cx, cy) = key(a);
-            for dx in -2..=2 {
-                for dy in -2..=2 {
-                    for &i in grid.get(&(cx + dx, cy + dy)).into_iter().flatten() {
-                        let z = stars[i].1;
-                        let (vx, vy) = (z.0 - a.0, z.1 - a.1);
-                        let u = (vx * sx + vy * sy) / l2;
-                        if !(-0.01..=1.01).contains(&u) {
-                            continue; // nearer another segment
-                        }
-                        let off = (sx * vy - sy * vx) / l2.sqrt() / px;
-                        if off.abs() <= reach && near_stars.get(&i).is_none_or(|e| off.abs() < e.1.abs()) {
-                            near_stars.insert(i, (along[k] + u * (along[k + 1] - along[k]), off));
+        for &(first, _, last) in &pieces {
+            for k in first..last {
+                let (a, b) = (pts[k].1, pts[k + 1].1);
+                let (sx, sy) = (b.0 - a.0, b.1 - a.1);
+                let l2 = sx * sx + sy * sy;
+                if l2 == 0.0 {
+                    continue;
+                }
+                let (cx, cy) = key(a);
+                for dx in -2..=2 {
+                    for dy in -2..=2 {
+                        for &i in grid.get(&(cx + dx, cy + dy)).into_iter().flatten() {
+                            let z = stars[i].1;
+                            let (vx, vy) = (z.0 - a.0, z.1 - a.1);
+                            let u = (vx * sx + vy * sy) / l2;
+                            if !(-0.01..=1.01).contains(&u) {
+                                continue; // nearer another segment
+                            }
+                            let off = (sx * vy - sy * vx) / l2.sqrt() / px;
+                            if off.abs() <= reach && near_stars.get(&i).is_none_or(|e| off.abs() < e.1.abs()) {
+                                near_stars.insert(i, (along[k] + u * (along[k + 1] - along[k]), off));
+                            }
                         }
                     }
                 }
             }
         }
-        // Follow the strand out from the middle star: its stars drift slowly off the
-        // curve (it's a bundle of nearly identical curves), so the line shifts sideways
-        // to follow each next star within `near` of where it has got to.
+        // Follow the strand out from each piece's seed star: its stars drift slowly off
+        // the curve (it's a bundle of nearly identical curves), so the line shifts
+        // sideways to follow each next star within `near` of where it has got to.
         let mut ordered: Vec<(f64, f64, usize)> = near_stars.iter().map(|(&i, &(a, o))| (a, o, i)).collect();
         ordered.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.2.cmp(&q.2)));
-        let start = ordered.partition_point(|e| e.0 < along[seed]);
         let mut on = Vec::new();
-        let mut knots = vec![(along[seed], 0.0)];
-        for dir in [1i32, -1] {
-            let mut o: f64 = 0.0;
-            let range: Box<dyn Iterator<Item = &(f64, f64, usize)>> =
-                if dir > 0 { Box::new(ordered[start..].iter()) } else { Box::new(ordered[..start].iter().rev()) };
-            for &(a, off, i) in range {
-                let r = off - o;
-                if r.abs() <= near {
-                    on.push(i);
-                    o = (o + 0.5 * r).clamp(-TRACK, TRACK);
-                    knots.push((a, o));
+        let mut knots = Vec::new();
+        for &(first, seed, last) in &pieces {
+            let (lo, hi) = (ordered.partition_point(|e| e.0 < along[first]), ordered.partition_point(|e| e.0 <= along[last]));
+            let start = ordered.partition_point(|e| e.0 < along[seed]).clamp(lo, hi);
+            knots.push((along[seed], 0.0));
+            for dir in [1i32, -1] {
+                let mut o: f64 = 0.0;
+                let range: Box<dyn Iterator<Item = &(f64, f64, usize)>> =
+                    if dir > 0 { Box::new(ordered[start..hi].iter()) } else { Box::new(ordered[lo..start].iter().rev()) };
+                for &(a, off, i) in range {
+                    let r = off - o;
+                    if r.abs() <= near {
+                        on.push(i);
+                        o = (o + 0.5 * r).clamp(-TRACK, TRACK);
+                        knots.push((a, o));
+                    }
                 }
             }
         }
@@ -353,8 +563,9 @@ pub fn find_lines(
         let offset_at = |a: f64| -> f64 {
             let k = knots.partition_point(|e| e.0 < a);
             match (k.checked_sub(1).map(|j| knots[j]), knots.get(k)) {
-                (Some(p), Some(q)) if q.0 > p.0 => p.1 + (q.1 - p.1) * (a - p.0) / (q.0 - p.0),
-                (Some(p), _) => p.1,
+                (Some(p), Some(q)) if q.0 > p.0 && q.0 - p.0 < 1e8 => p.1 + (q.1 - p.1) * (a - p.0) / (q.0 - p.0),
+                (Some(p), Some(q)) => if a - p.0 <= q.0 - a { p.1 } else { q.1 },
+                (Some(p), None) => p.1,
                 (None, Some(q)) => q.1,
                 (None, None) => 0.0,
             }
@@ -366,14 +577,18 @@ pub fn find_lines(
         if excess < min_excess || on.len() < min_stars {
             continue;
         }
-        // where to draw it: the curve, shifted sideways by the offset
-        let drawn: Vec<(f64, f64)> = (0..back.len())
-            .map(|k| {
-                let (a, b) = (back[k.saturating_sub(1)].1, back[(k + 1).min(back.len() - 1)].1);
-                let (sx, sy) = (b.0 - a.0, b.1 - a.1);
-                let l = sx.hypot(sy).max(f64::MIN_POSITIVE);
+        // where to draw it: the curve, shifted sideways (to its left) by the offset
+        let drawn: Vec<(f64, f64)> = pts
+            .iter()
+            .enumerate()
+            .map(|(k, &(a, z))| {
+                let (sx, sy) = pencil.tangent(a, z);
+                let l = sx.hypot(sy);
+                if !(l > 0.0 && l.is_finite()) {
+                    return z;
+                }
                 let o = offset_at(along[k]) * px;
-                (back[k].1 .0 - sy / l * o, back[k].1 .1 + sx / l * o)
+                (z.0 - sy / l * o, z.1 + sx / l * o)
             })
             .collect();
         // The stretches worth drawing: from star to star along the curve, bridging gaps
@@ -381,25 +596,26 @@ pub fn find_lines(
         // pixels apart), but not the far wider gap across a flower's empty middle.
         let mut marks: Vec<f64> = on.iter().map(|i| near_stars[i].0).collect();
         marks.sort_by(f64::total_cmp);
-        let mut spacings: Vec<f64> = marks.windows(2).map(|w| w[1] - w[0]).filter(|d| *d > 0.0).collect();
+        let mut spacings: Vec<f64> = marks.windows(2).map(|w| w[1] - w[0]).filter(|d| *d > 0.0 && *d < 1e8).collect();
         spacings.sort_by(f64::total_cmp);
         let typical = spacings.get(spacings.len() / 2).copied().unwrap_or(GAP);
-        let size = ((x1 - x0).max(y1 - y0) / px).max(1.0);
         let gap = (GAP_TIMES * typical).clamp(GAP, size / 4.0);
         let pad = gap.min(GAP); // drawn a little past the end stars
-        let index_at = |a: f64| along.partition_point(|&v| v < a).min(back.len() - 1);
         let mut parts: Vec<(usize, usize)> = Vec::new();
         let mut last = f64::MIN;
         for m in marks {
+            // within the piece the star is on
+            let &(first, _, end) = pieces.iter().find(|p| along[p.2] >= m).unwrap_or(&pieces[pieces.len() - 1]);
+            let index_at = |a: f64| (first + along[first..=end].partition_point(|&v| v < a)).min(end);
             let (lo, hi) = (index_at(m - pad), index_at(m + pad));
             match parts.last_mut() {
-                Some(p) if m - last <= gap => p.1 = p.1.max(hi),
+                Some(p) if m - last <= gap && p.0 >= first => p.1 = p.1.max(hi),
                 _ => parts.push((lo, hi)),
             }
             last = m;
         }
         let n = on.len();
-        cands.push((FoundLine { pencil: c.pencil.clone(), points: back, drawn, stars: n, excess, parts }, on));
+        cands.push((FoundLine { pencil, points: pts, drawn, stars: n, excess, parts, label: None, height: 0 }, on));
     }
     // greedy: the line with the most stars not already on a chosen line
     let mut claimed: HashSet<usize> = HashSet::new();
@@ -421,28 +637,6 @@ pub fn find_lines(
         }
     }
     out
-}
-
-/// A string of beads found in a render: members `p + j·q` for j in `js` (rising), whose
-/// roots are `roots`.
-#[derive(Clone, Debug)]
-pub struct Chain {
-    pub pencil: Pencil,
-    pub js: Vec<i64>,
-    pub roots: Vec<(f64, f64)>,
-}
-
-/// All the chains sharing one step q: around a flower these are its field lines.
-#[derive(Clone, Debug)]
-pub struct Family {
-    pub q: Vec<i64>,
-    pub chains: Vec<Chain>,
-}
-
-impl Family {
-    pub fn stars(&self) -> usize {
-        self.chains.iter().map(|c| c.js.len()).sum()
-    }
 }
 
 /// The stars of a render: each distinct best polynomial, with its root (by Newton from
@@ -472,12 +666,13 @@ pub fn stars_of(r: &crate::engine::Render) -> Vec<(Vec<i64>, (f64, f64))> {
     out
 }
 
-/// The strings of beads among `stars`: steps q that link many neighbouring stars
-/// (p, p + q, p + 2q, ... with at most one missing in a row), grouped into families by
-/// step, the families with the most stars first: at most `limit` families, of chains of
-/// at least `min_chain` stars.
-pub fn find_families(stars: &[(Vec<i64>, (f64, f64))], min_chain: usize, limit: usize) -> Vec<Family> {
-    use std::collections::{HashMap, HashSet};
+/// The planes among `stars` that many pairs of near neighbours span (all the stars of a
+/// line lie in its plane, so each star and the next along the line span it, however the
+/// step between them changes): those with at least `min` stars from such pairs, the most
+/// first, at most `limit`. Each as two of its simplest members, with its stars from the
+/// pairs.
+pub fn find_planes(stars: &[(Vec<i64>, (f64, f64))], min: usize, limit: usize) -> Vec<(Pencil, Vec<usize>)> {
+    use std::collections::HashMap;
     let n = stars.len();
     if n < 2 {
         return Vec::new();
@@ -493,12 +688,7 @@ pub fn find_families(stars: &[(Vec<i64>, (f64, f64))], min_chain: usize, limit: 
     for (i, (_, z)) in stars.iter().enumerate() {
         grid.entry(key(*z)).or_default().push(i);
     }
-    let len = stars.iter().map(|s| s.0.len()).max().unwrap_or(0);
-    let pad = |v: &[i64]| -> Vec<i64> { (0..len).map(|k| *v.get(k).unwrap_or(&0)).collect() };
-    let polys: Vec<Vec<i64>> = stars.iter().map(|s| pad(&s.0)).collect();
-    let index: HashMap<&[i64], usize> = polys.iter().enumerate().map(|(i, p)| (p.as_slice(), i)).collect();
-    // count the steps between near neighbours
-    let mut counts: HashMap<Vec<i64>, Vec<usize>> = HashMap::new();
+    let mut planes: HashMap<Plane, Vec<usize>> = HashMap::new();
     for (i, (_, z)) in stars.iter().enumerate() {
         let (cx, cy) = key(*z);
         let mut near: Vec<(f64, usize)> = Vec::new();
@@ -509,122 +699,71 @@ pub fn find_families(stars: &[(Vec<i64>, (f64, f64))], min_chain: usize, limit: 
                 }
             }
         }
-        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         for &(_, j) in near.iter().take(8) {
             if j < i {
                 continue; // each pair once
             }
-            for s in [-1, 1] {
-                let d: Vec<i64> = polys[j].iter().zip(&polys[i]).map(|(b, a)| b + s * a).collect();
-                if d.iter().any(|&x| x != 0) {
-                    counts.entry(primitive(&d)).or_default().extend([i, j]);
-                }
+            if let Some(pl) = Plane::of(&stars[i].0, &stars[j].0) {
+                planes.entry(pl).or_default().extend([i, j]);
             }
         }
     }
-    let mut steps: Vec<(Vec<usize>, Vec<i64>)> = counts.into_iter().filter(|(_, c)| c.len() >= 6).map(|(q, c)| (c, q)).collect();
-    steps.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
-    steps.truncate(400);
-    let find = |v: &[i64]| index.get(normal(v).as_slice()).copied();
-    let mut families: Vec<Family> = Vec::new();
-    for (seen, q) in steps {
-        let q = pad(&q);
-        let mut used: HashSet<usize> = HashSet::new();
-        let mut chains = Vec::new();
-        let mut seen = seen;
-        seen.sort_unstable();
-        seen.dedup();
-        for start in seen {
-            if used.contains(&start) {
-                continue;
-            }
-            // walk back to the first member (allowing one missing), then forward
-            let at = |base: &[i64], j: i64| -> Vec<i64> { base.iter().zip(&q).map(|(a, b)| a + j * b).collect() };
-            let base = polys[start].clone();
-            let mut lo = 0i64;
-            while find(&at(&base, lo - 1)).is_some() || find(&at(&base, lo - 2)).is_some() {
-                lo -= if find(&at(&base, lo - 1)).is_some() { 1 } else { 2 };
-            }
-            let mut js = Vec::new();
-            let mut members = Vec::new();
-            let mut j = lo;
-            loop {
-                match find(&at(&base, j)) {
-                    Some(m) => {
-                        js.push(j - lo);
-                        members.push(m);
-                        j += 1;
-                    }
-                    None if find(&at(&base, j + 1)).is_some() => j += 1,
-                    None => break,
-                }
-            }
-            used.extend(members.iter().copied());
-            if members.len() >= min_chain {
-                let p = at(&base, lo);
-                chains.push(Chain { pencil: Pencil { p, q: q.clone() }, js, roots: members.iter().map(|&m| stars[m].1).collect() });
-            }
-        }
-        if !chains.is_empty() {
-            families.push(Family { q: primitive(&q), chains });
-        }
-    }
-    families.sort_by(|a, b| b.stars().cmp(&a.stars()).then(a.q.cmp(&b.q)));
-    // a star belongs to the strongest family that has it
-    let mut taken: HashSet<Vec<i64>> = HashSet::new();
-    let mut out = Vec::new();
-    for mut f in families {
-        f.chains.retain(|c| c.js.iter().all(|&j| !taken.contains(&normal(&c.pencil.member(j)))));
-        if f.chains.is_empty() {
-            continue;
-        }
-        for c in &f.chains {
-            taken.extend(c.js.iter().map(|&j| normal(&c.pencil.member(j))));
-        }
-        out.push(f);
-        if out.len() >= limit {
-            break;
-        }
-    }
-    out
+    let mut out: Vec<Vec<usize>> = planes
+        .into_values()
+        .filter_map(|mut v| {
+            v.sort_unstable();
+            v.dedup();
+            (v.len() >= min).then_some(v)
+        })
+        .collect();
+    out.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    out.truncate(limit);
+    out.into_iter()
+        .filter_map(|v| {
+            let u = &stars[v[0]].0;
+            let w = v[1..].iter().map(|&j| &stars[j].0).find(|w| Plane::of(u, w).is_some())?;
+            Some((Pencil::reduced(u, w), v))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- following a line
 
-/// A stretch of a line of stars for a video to follow: the root of `pencil` that is at
-/// `z0` when t = t0, followed until t = t1.
+/// A stretch of a line of stars for a video to follow: the root of cos θ·p + sin θ·q
+/// (`pencil`) that is at `z0` when θ = a0, followed until θ = a1.
 #[derive(Clone, Debug)]
 pub struct LocusPath {
     pub pencil: Pencil,
-    pub t0: f64,
+    pub a0: f64,
     pub z0: (f64, f64),
-    pub t1: f64,
-    /// (length so far, t, z) along the way
+    pub a1: f64,
+    /// (length so far, θ, z) along the way
     table: Vec<(f64, f64, (f64, f64))>,
 }
 
 impl PartialEq for LocusPath {
     fn eq(&self, o: &LocusPath) -> bool {
-        (&self.pencil, self.t0, self.z0, self.t1) == (&o.pencil, o.t0, o.z0, o.t1)
+        (&self.pencil, self.a0, self.z0, self.a1) == (&o.pencil, o.a0, o.z0, o.a1)
     }
 }
 
 impl LocusPath {
-    /// None if the root can't be followed from t0 to t1.
-    pub fn new(pencil: Pencil, t0: f64, z0: (f64, f64), t1: f64) -> Option<LocusPath> {
-        let rough = pencil.trace(t0, t1, z0, f64::INFINITY)?;
+    /// None if the root can't be followed from a0 to a1.
+    pub fn new(pencil: Pencil, a0: f64, z0: (f64, f64), a1: f64) -> Option<LocusPath> {
+        let rough = pencil.trace(a0, a1, z0, f64::INFINITY)?;
         let len: f64 = rough.windows(2).map(|w| cabs((w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1))).sum();
-        let pts = pencil.trace(t0, t1, z0, (len / 2000.0).max(f64::MIN_POSITIVE))?;
+        let pts = pencil.trace(a0, a1, z0, (len / 2000.0).max(f64::MIN_POSITIVE))?;
         let mut s = 0.0;
         let mut table = Vec::with_capacity(pts.len());
-        for (k, &(t, z)) in pts.iter().enumerate() {
+        for (k, &(a, z)) in pts.iter().enumerate() {
             if k > 0 {
                 let p = pts[k - 1].1;
                 s += cabs((z.0 - p.0, z.1 - p.1));
             }
-            table.push((s, t, z));
+            table.push((s, a, z));
         }
-        Some(LocusPath { pencil, t0, z0, t1, table })
+        Some(LocusPath { pencil, a0, z0, a1, table })
     }
 
     pub fn start(&self) -> (f64, f64) {
@@ -640,14 +779,8 @@ impl LocusPath {
         self.table[self.table.len() - 1].0
     }
 
-    /// How many of the progression's stars lie along the way (whole numbers t).
-    pub fn beads(&self) -> usize {
-        let (lo, hi) = (self.t0.min(self.t1), self.t0.max(self.t1));
-        (hi.floor() - lo.ceil() + 1.0).max(0.0) as usize
-    }
-
     /// The point a fraction `frac` of the length along: exactly on the line (Newton at
-    /// the t found from the table), and exactly the ends at 0 and 1.
+    /// the θ found from the table), and exactly the ends at 0 and 1.
     pub fn point_at(&self, frac: f64) -> (f64, f64) {
         if frac <= 0.0 {
             return self.start();
@@ -669,7 +802,7 @@ impl LocusPath {
         nearest_on(self.table.iter().map(|e| e.2), z).0
     }
 
-    /// t and the point a fraction `frac` of the length along.
+    /// θ and the point a fraction `frac` of the length along.
     fn at_fraction(&self, frac: f64) -> (f64, (f64, f64)) {
         let s = frac.clamp(0.0, 1.0) * self.length();
         let k = self.table.partition_point(|e| e.0 <= s).clamp(1, self.table.len() - 1);
@@ -681,12 +814,12 @@ impl LocusPath {
     /// The two halves either side of the point a fraction `frac` along.
     pub fn split(&self, frac: f64) -> Option<(LocusPath, LocusPath)> {
         let (t, z) = self.at_fraction(frac);
-        Some((LocusPath::new(self.pencil.clone(), self.t0, self.z0, t)?, LocusPath::new(self.pencil.clone(), t, z, self.t1)?))
+        Some((LocusPath::new(self.pencil.clone(), self.a0, self.z0, t)?, LocusPath::new(self.pencil.clone(), t, z, self.a1)?))
     }
 
     /// The same stretch the other way.
     pub fn reversed(&self) -> Option<LocusPath> {
-        LocusPath::new(self.pencil.clone(), self.t1, self.end(), self.t0)
+        LocusPath::new(self.pencil.clone(), self.a1, self.end(), self.a0)
     }
 
     /// This stretch followed by `next`, if that carries on along the same curve.
@@ -694,28 +827,83 @@ impl LocusPath {
         let e = self.end();
         // (allowing for rounding: the two ends are the same root, found twice)
         let close = cabs((next.start().0 - e.0, next.start().1 - e.1)) <= 1e-9 * self.length() + 1e-13 * cabs(e);
-        (self.pencil == next.pencil && self.t1 == next.t0 && close).then(|| LocusPath::new(self.pencil.clone(), self.t0, self.z0, next.t1)).flatten()
+        (self.pencil == next.pencil && self.a1 == next.a0 && close).then(|| LocusPath::new(self.pencil.clone(), self.a0, self.z0, next.a1)).flatten()
     }
 
-    /// For the project file: "p;q;t0;re;im;t1", coefficients separated by spaces.
+    /// The same path, lengthened or shortened at its end to `length` along the line (or
+    /// as far as it can be followed). None if it can't be followed at all.
+    pub fn with_length(&self, length: f64) -> Option<LocusPath> {
+        along(&self.pencil, self.a0, self.z0, self.up(), length)
+    }
+
+    /// Whether it goes the way θ rises.
+    pub fn up(&self) -> bool {
+        self.a1 >= self.a0
+    }
+
+    /// The line carried on from where this path ends, the same way, for `length`.
+    pub fn continued(&self, length: f64) -> Option<LocusPath> {
+        along(&self.pencil, self.a1, self.end(), self.up(), length)
+    }
+
+    /// Whether `next` carries on from this path: the same curve, from where it ends.
+    pub fn carries_on(&self, next: &LocusPath, tol: f64) -> bool {
+        let e = self.end();
+        self.pencil == next.pencil && self.a1 == next.a0 && cabs((next.start().0 - e.0, next.start().1 - e.1)) <= tol
+    }
+
+    /// For the project file: "p;q;θ0;re;im;θ1;angle", coefficients separated by spaces.
     pub fn to_text(&self) -> String {
         let join = |v: &[i64]| v.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
-        format!("{};{};{};{};{};{}", join(&self.pencil.p), join(&self.pencil.q), self.t0, self.z0.0, self.z0.1, self.t1)
+        format!("{};{};{};{};{};{};angle", join(&self.pencil.p), join(&self.pencil.q), self.a0, self.z0.0, self.z0.1, self.a1)
     }
 
+    /// Reads `to_text`, or version 0.4.0's "p;q;t0;re;im;t1", which followed the roots
+    /// of p + t·q (the same as θ = arctan t).
     pub fn from_text(s: &str) -> Option<LocusPath> {
         let f: Vec<&str> = s.trim().split(';').collect();
-        if f.len() != 6 {
-            return None;
-        }
+        let old = match (f.len(), f.get(6)) {
+            (6, _) => true,
+            (7, Some(&"angle")) => false,
+            _ => return None,
+        };
         let ints = |t: &str| t.split_whitespace().map(|c| c.parse::<i64>().ok()).collect::<Option<Vec<i64>>>();
         let num = |t: &str| t.trim().parse::<f64>().ok().filter(|v| v.is_finite());
         let pencil = Pencil { p: ints(f[0])?, q: ints(f[1])? };
         if pencil.q.iter().all(|&c| c == 0) {
             return None;
         }
-        LocusPath::new(pencil, num(f[2])?, (num(f[3])?, num(f[4])?), num(f[5])?)
+        let (mut a0, mut a1) = (num(f[2])?, num(f[5])?);
+        if old {
+            (a0, a1) = (a0.atan(), a1.atan());
+        }
+        LocusPath::new(pencil, a0, (num(f[3])?, num(f[4])?), a1)
     }
+}
+
+/// The path from the root at z0 (when θ = a0) as θ rises (`up`) or falls, until it has
+/// gone `length` along the line (or as far as it can be followed).
+fn along(pencil: &Pencil, a0: f64, z0: (f64, f64), up: bool, length: f64) -> Option<LocusPath> {
+    let (mut went, mut last) = (0.0, z0);
+    let dir = if up { 1.0 } else { -1.0 };
+    let span = 2.0 * std::f64::consts::PI * pencil.p.len().max(2) as f64;
+    let mut stop = |_: f64, z: (f64, f64)| {
+        went += cabs((z.0 - last.0, z.1 - last.1));
+        last = z;
+        went >= length
+    };
+    let (pts, _) = pencil.walk(a0, a0 + dir * span, z0, (length / 2000.0).max(f64::MIN_POSITIVE), &mut stop);
+    // the last step went past `length`: back to where it's reached, between its ends
+    let mut a1 = pts.last()?.0;
+    if pts.len() >= 2 {
+        let total: f64 = pts.windows(2).map(|w| cabs((w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1))).sum();
+        let (p, q) = (pts[pts.len() - 2], pts[pts.len() - 1]);
+        let last = cabs((q.1 .0 - p.1 .0, q.1 .1 - p.1 .1));
+        if total > length && last > 0.0 {
+            a1 = p.0 + (q.0 - p.0) * ((last - (total - length)) / last).clamp(0.0, 1.0);
+        }
+    }
+    (a1 != a0).then(|| LocusPath::new(pencil.clone(), a0, z0, a1)).flatten()
 }
 
 /// The nearest point to z of the polyline through `pts`, and its distance.
@@ -747,27 +935,17 @@ impl FoundLine {
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    /// Which way the line heads at sample k as t rises: (dx, dy), on the plane.
+    /// Which way the line heads at sample k as θ rises: (dx, dy), on the plane.
     pub fn heading(&self, k: usize) -> (f64, f64) {
-        let (a, b) = (self.points[k.saturating_sub(1)].1, self.points[(k + 1).min(self.points.len() - 1)].1);
-        (b.0 - a.0, b.1 - a.1)
+        let (a, z) = self.points[k];
+        self.pencil.tangent(a, z)
     }
 
-    /// A stretch of the line for a video to pan along: from sample k, as t rises (`up`)
+    /// A stretch of the line for a video to pan along: from sample k, as θ rises (`up`)
     /// or falls, until it has gone `length` (or the curve ends).
     pub fn stretch(&self, k: usize, up: bool, length: f64) -> Option<LocusPath> {
-        use std::cell::Cell;
-        let (t0, z0) = self.points[k];
-        let (went, last) = (Cell::new(0.0), Cell::new(z0));
-        let stop = |z: (f64, f64)| {
-            let l = last.replace(z);
-            went.set(went.get() + cabs((z.0 - l.0, z.1 - l.1)));
-            went.get() >= length
-        };
-        let dir = if up { 1.0 } else { -1.0 };
-        let (pts, _) = self.pencil.walk(t0, t0 + dir * 1e6, z0, (length / 2000.0).max(f64::MIN_POSITIVE), &stop);
-        let &(t1, _) = pts.last()?;
-        (t1 != t0).then(|| LocusPath::new(self.pencil.clone(), t0, z0, t1)).flatten()
+        let (a0, z0) = self.points[k];
+        along(&self.pencil, a0, z0, up, length)
     }
 
     /// The nearest point of the line (where it's drawn) to z, and its distance.
@@ -777,53 +955,6 @@ impl FoundLine {
             .map(|&(a, b)| nearest_on(self.drawn[a..=b].iter().copied(), z))
             .fold(((f64::NAN, f64::NAN), f64::MAX), |x, y| if y.1 < x.1 { y } else { x })
     }
-}
-
-/// Of `lines` (found around `a`), the one that passes nearest both `a` and `b` (followed
-/// onwards beyond what was found), within `tol_a` of `a` and `tol_b` of `b`: the path
-/// along it between the nearest points to them. Nearest rather than strongest: lines of
-/// one family often run side by side, a little apart.
-pub fn path_between(lines: &[FoundLine], a: (f64, f64), tol_a: f64, b: (f64, f64), tol_b: f64) -> Option<LocusPath> {
-    use std::cell::Cell;
-    let gap = cabs((b.0 - a.0, b.1 - a.1));
-    // (how far off, relative to the tolerances; the path)
-    let mut best_path: Option<(f64, LocusPath)> = None;
-    for line in lines {
-        // the sample nearest a where the line has stars (as drawn); the path starts on the
-        // curve there, exactly, at its own t
-        let near_a = line.parts.iter().flat_map(|&(s, e)| s..=e);
-        let Some(k) = near_a.min_by(|&p, &q| cabs((line.drawn[p].0 - a.0, line.drawn[p].1 - a.1)).total_cmp(&cabs((line.drawn[q].0 - a.0, line.drawn[q].1 - a.1)))) else {
-            continue;
-        };
-        let (ta, za) = line.points[k];
-        if cabs((za.0 - a.0, za.1 - a.1)) > tol_a {
-            continue;
-        }
-        let step = (gap.max(tol_b) / 2000.0).max(f64::MIN_POSITIVE);
-        for dir in [1.0, -1.0] {
-            // follow it until it has come within tol_b of b and is moving away again,
-            // or has gone ten times as far as b is
-            let (best, went, last) = (Cell::new(f64::MAX), Cell::new(0.0), Cell::new(za));
-            let stop = |z: (f64, f64)| {
-                let l = last.replace(z);
-                went.set(went.get() + cabs((z.0 - l.0, z.1 - l.1)));
-                let d = cabs((z.0 - b.0, z.1 - b.1));
-                best.set(best.get().min(d));
-                (best.get() <= tol_b && d > best.get() + tol_b) || went.get() > 10.0 * gap + 4.0 * tol_b
-            };
-            let (pts, _) = line.pencil.walk(ta, ta + dir * 1e6, za, step, &stop);
-            let Some(&(tb, zb)) = pts.iter().min_by(|p, q| cabs((p.1 .0 - b.0, p.1 .1 - b.1)).total_cmp(&cabs((q.1 .0 - b.0, q.1 .1 - b.1)))) else {
-                continue;
-            };
-            let off = (cabs((za.0 - a.0, za.1 - a.1)) / tol_a).max(cabs((zb.0 - b.0, zb.1 - b.1)) / tol_b);
-            if off <= 1.0 && tb != ta && best_path.as_ref().is_none_or(|bp| off < bp.0) {
-                if let Some(p) = LocusPath::new(line.pencil.clone(), ta, za, tb) {
-                    best_path = Some((off, p));
-                }
-            }
-        }
-    }
-    best_path.map(|bp| bp.1)
 }
 
 #[cfg(test)]
@@ -843,8 +974,8 @@ mod tests {
         find_lines(&stars_of(r), view, px, 0.75, 3.0, 8, 20)
     }
 
-    /// Whether q is a multiple of d.
-    fn divides(q: &[i64], d: &[i64]) -> bool {
+    /// The remainder of q on division by d.
+    fn remainder(q: &[i64], d: &[i64]) -> Vec<f64> {
         let mut r: Vec<f64> = q.iter().map(|&c| c as f64).collect();
         let n = d.len() - 1;
         while r.len() > n {
@@ -855,7 +986,8 @@ mod tests {
             }
             r.pop();
         }
-        r.iter().all(|c| c.abs() < 1e-6)
+        r.resize(n, 0.0);
+        r
     }
 
     /// A strand's stars drift slowly off any one curve (it's a bundle of nearly identical
@@ -886,7 +1018,29 @@ mod tests {
         assert_eq!(p.member(2), vec![1, 4, 3]);
     }
 
-    /// The roots of a palindromic progression stay exactly on the unit circle.
+    /// A plane is the same whichever two of its members span it, and holds exactly its
+    /// integer combinations; the simplest pair spans it too.
+    #[test]
+    fn planes() {
+        let (p, q) = (vec![3, -1, 4, 1], vec![5, 9, -2, 6]);
+        let comb = |a: i64, b: i64| p.iter().zip(&q).map(|(x, y)| a * x + b * y).collect::<Vec<i64>>();
+        let pl = Plane::of(&p, &q).unwrap();
+        assert_eq!(Plane::of(&comb(2, 7), &comb(-3, 5)), Some(pl.clone()));
+        assert!(pl.has(&comb(11, -4)) && pl.has(&p) && !pl.has(&[3, -1, 4, 2]));
+        assert_eq!(Plane::of(&p, &comb(-2, 0)), None);
+        let r = Pencil::reduced(&comb(13, 21), &comb(8, 13));
+        assert_eq!(r.plane(), Some(pl));
+        assert_eq!(r.p.iter().map(|c| c * c).sum::<i64>().min(r.q.iter().map(|c| c * c).sum()), 1 + 9 + 16 + 1);
+        // the angle of a member, and the root there is its root
+        let a = r.angle_of(&comb(2, 3));
+        let z = r.root(a, (0.3, 0.9)).unwrap();
+        let (v, _) = eval(&comb(2, 3).iter().map(|&c| c as f64).collect::<Vec<_>>(), z);
+        assert!(cabs(v) < 1e-9, "{v:?}");
+    }
+
+    /// The roots of a palindromic plane stay exactly on the unit circle, and following
+    /// one by the angle passes through the root of q (at θ = π/2), where p + t·q would
+    /// have stopped.
     #[test]
     fn palindromic_locus_is_the_unit_circle() {
         let p = Pencil { p: vec![1, 1, 1, 1, 1], q: vec![1, 0, 0, 0, 1] };
@@ -896,11 +1050,20 @@ mod tests {
         for (_, z) in pts {
             assert!((cabs(z) - 1.0).abs() < 1e-12, "{z:?}");
         }
+        let half = std::f64::consts::FRAC_PI_2;
+        let (round, _) = p.walk(0.0, 3.0, z0, 1e-2, &mut |_, _| false);
+        assert!(round.last().unwrap().0 > half + 0.1, "{:?}", round.last());
+        for (_, z) in &round {
+            assert!((cabs(*z) - 1.0).abs() < 1e-12, "{z:?}");
+        }
+        let zq = p.root(half, round.iter().min_by(|a, b| (a.0 - half).abs().total_cmp(&(b.0 - half).abs())).unwrap().1).unwrap();
+        let (v, _) = eval(&[1.0, 0.0, 0.0, 0.0, 1.0], zq);
+        assert!(cabs(v) < 1e-12, "{zq:?}");
     }
 
     /// Around the user's "lines not following" flower, a root of 12x² − 7x + 5, the
-    /// strongest lines are its field lines: their steps are multiples of the quadratic,
-    /// with several times as many stars on them as chance would put there.
+    /// strongest lines are its field lines: their planes hold a multiple of the quadratic
+    /// (a row's step), with several times as many stars on them as chance would put there.
     #[test]
     fn finds_a_flowers_field_lines() {
         let beta = (7.0 / 24.0, (5.0f64 / 12.0 - 49.0 / 576.0).sqrt());
@@ -908,14 +1071,19 @@ mod tests {
         let lines = lines_of(&r);
         assert!(lines.len() >= 3, "{}", lines.len());
         let f = [5, -7, 12];
-        let on_flower = lines.iter().filter(|l| divides(&l.pencil.q, &f)).count();
+        // some combination of p and q is a multiple of f: their remainders are parallel
+        let holds_f = |l: &FoundLine| {
+            let (a, b) = (remainder(&l.pencil.p, &f), remainder(&l.pencil.q, &f));
+            (a[0] * b[1] - a[1] * b[0]).abs() < 1e-9
+        };
+        let on_flower = lines.iter().filter(|l| holds_f(l)).count();
         assert!(on_flower * 2 > lines.len(), "{on_flower} of {}", lines.len());
         for l in &lines {
             assert!(l.excess >= 3.0 && !l.parts.is_empty());
             // the points are on the locus
-            for &(t, z) in l.points.iter().step_by(97) {
-                let (v, d) = eval(&l.pencil.at(t), z);
-                assert!(cabs(v) <= 1e-9 * cabs(d) * 5e-4, "{t} {z:?}");
+            for &(a, z) in l.points.iter().step_by(97) {
+                let (v, d) = eval(&l.pencil.at(a), z);
+                assert!(cabs(v) <= 1e-9 * cabs(d) * 5e-4, "{a} {z:?}");
             }
         }
     }
@@ -925,15 +1093,35 @@ mod tests {
     fn finds_the_unit_circle() {
         let r = render_square(4, 10, (2.0f64.cos(), 2.0f64.sin()), 0.005, 160);
         let lines = lines_of(&r);
-        let circle = lines.iter().find(|l| l.pencil.q.iter().eq(l.pencil.q.iter().rev()));
-        let c = circle.unwrap_or_else(|| panic!("{:?}", lines.iter().map(|l| poly_text(&l.pencil.q)).collect::<Vec<_>>()));
+        let pal = |v: &[i64]| v.len() == 5 && v.iter().eq(v.iter().rev());
+        let circle = lines.iter().find(|l| pal(&l.pencil.p) && pal(&l.pencil.q));
+        let c = circle.unwrap_or_else(|| panic!("{:?}", lines.iter().map(|l| l.pencil.text()).collect::<Vec<_>>()));
         for &(_, z) in &c.points {
             assert!((cabs(z) - 1.0).abs() < 1e-12);
         }
     }
 
-    /// A path between two points of a found line follows its locus exactly, ends at the
-    /// nearest points to them, and survives the project file.
+    /// The user's "cricle broken" location: a line (a big circle, nearly straight here)
+    /// whose step from star to star changes at each bright star on it is found whole,
+    /// through the bright stars, rather than stopping at one.
+    #[test]
+    fn lines_go_through_bright_stars() {
+        let r = render_square(3, 14000, (0.4717805905011801, 0.8672687149980084), 5.93e-8, 300);
+        let lines = lines_of(&r);
+        let best = &lines[0];
+        let px = (r.re_axis[1] - r.re_axis[0]).abs();
+        // drawn right across the view, in one piece
+        let drawn: f64 = best.parts.iter().map(|&(a, b)| best.drawn[a..=b].windows(2).map(|w| cabs((w[1].0 - w[0].0, w[1].1 - w[0].1))).sum::<f64>()).sum();
+        assert!(drawn / px > 250.0, "{} px, {} parts", drawn / px, best.parts.len());
+        // and its stars are all in the one plane, with more than one step between them
+        let pl = best.pencil.plane().unwrap();
+        let stars = stars_of(&r);
+        let on: Vec<&Vec<i64>> = stars.iter().filter(|s| pl.has(&s.0)).map(|s| &s.0).collect();
+        assert!(on.len() >= 20, "{}", on.len());
+    }
+
+    /// A stretch of a found line follows its locus exactly, starts at the sample asked
+    /// for, and survives the project file.
     #[test]
     fn paths_follow_a_line() {
         let beta = (7.0 / 24.0, (5.0f64 / 12.0 - 49.0 / 576.0).sqrt());
@@ -941,12 +1129,10 @@ mod tests {
         let lines = lines_of(&r);
         let l = &lines[0];
         let (s, e) = l.parts[0];
-        let (a, b) = (l.points[s + (e - s) / 5].1, l.points[e - (e - s) / 5].1);
-        let tol = 2e-5;
-        let path = path_between(&lines, (a.0 + 3e-6, a.1), tol, (b.0, b.1 - 3e-6), tol).expect("no path");
-        assert!(cabs((path.start().0 - a.0, path.start().1 - a.1)) < tol);
-        assert!(cabs((path.end().0 - b.0, path.end().1 - b.1)) < tol);
-        assert!(path.length() >= cabs((b.0 - a.0, b.1 - a.1)) * 0.999);
+        let ka = s + (e - s) / 5;
+        let path = l.stretch(ka, true, 2e-4).expect("no path");
+        assert!(cabs((path.start().0 - l.points[ka].1 .0, path.start().1 - l.points[ka].1 .1)) < 1e-15);
+        assert!((path.length() - 2e-4).abs() < 1e-6, "{}", path.length());
         for k in 0..=20 {
             let z = path.point_at(k as f64 / 20.0);
             // on the curve; the table's straight steps cut its corners by a little
@@ -958,8 +1144,10 @@ mod tests {
         let back = LocusPath::from_text(&path.to_text()).unwrap();
         assert_eq!(back, path);
         assert_eq!(back.point_at(0.37), path.point_at(0.37));
-        // nothing near a line: no path
-        assert_eq!(path_between(&lines, (beta.0 + 4e-4, beta.1 + 4e-4), 1e-9, b, 1e-9), None);
+        // version 0.4.0's text, along p + t·q: the same stretch
+        let old = format!("{};{};0;{};{};0.5", "1 1 1 1 1", "1 0 0 0 1", (1.2566370614359172f64).cos(), (1.2566370614359172f64).sin());
+        let o = LocusPath::from_text(&old).unwrap();
+        assert!((o.a1 - 0.5f64.atan()).abs() < 1e-15);
         // a stretch for a pan video (right-click on a line): from the sample, either way,
         // as long as asked, on the curve
         let k = s + (e - s) / 2;
@@ -969,6 +1157,10 @@ mod tests {
             assert!((st.length() - 3e-4).abs() < 1e-6, "{}", st.length());
             let (h, d) = (l.heading(k), (st.point_at(0.01).0 - st.start().0, st.point_at(0.01).1 - st.start().1));
             assert_eq!(h.0 * d.0 + h.1 * d.1 > 0.0, up, "heads the way asked");
+            // and lengthened, from the same start
+            let longer = st.with_length(6e-4).unwrap();
+            assert_eq!(longer.start(), st.start());
+            assert!((longer.length() - 6e-4).abs() < 2e-6, "{}", longer.length());
         }
     }
 }

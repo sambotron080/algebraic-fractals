@@ -29,11 +29,13 @@ The [user guide](docs/USER-GUIDE.md) explains everything.
 
 **The explorer** (the main window):
 - click to zoom, with the order, max coefficient, root density and resolution always on screen, and the rest in popups;
+- or fly around with the keyboard (W A S D or the arrows to move, E and Q to zoom), smoothly and with no black edges: the picture around you is rendered ahead in tiles, as fast as the rendering keeps up with;
 - recolour instantly, with 23 colormaps and image-editing sliders;
 - show a transform of the picture instead: its Fourier spectrum, autocorrelation, Radon transform (which straight lines the points line up along) or a log-polar view;
 - predict how dense the stars will be before rendering, and choose the order or max coefficient to keep that density steady as you zoom;
 - hover to see the polynomial behind every point;
-- find and draw the lines of stars in the picture (strings of beads: the magnetic-field curves around flowers, the unit circle at high orders), and right-click one to start a video panning along it;
+- find and draw the lines of stars in the picture (families of polynomials whose roots share a curve: the magnetic-field curves around flowers, the unit circle at high orders), and right-click one to start a video panning along it;
+- draw the simple mirror circles and lines, with their equations: the unit circle, and the circles and lines that fan out from the quadratic numbers;
 - hide orbs: skip the polynomials with a repeated root, whose glow otherwise covers the stars around simple numbers as you zoom in;
 - an optional number line along the real axis, whose labels follow the zoom (in saved images and videos too);
 - square, widescreen and portrait phone-screen images (for wallpapers), or fill the window;
@@ -43,9 +45,9 @@ The [user guide](docs/USER-GUIDE.md) explains everything.
 - a path from a start, through any number of waypoints, to a finish: taken from a group of locations, or added from the explorer's view;
 - a small render of every waypoint, always in view, that updates as you change the settings;
 - each waypoint's max coefficient chosen automatically or by hand, with the frames between following a smooth curve and new stars fading in; or **keep flower size** to dive into a flower while it stays the same size on screen;
-- **follow line**: a pan that follows a line of stars exactly, along its curve;
+- **follow line**: a pan that follows a line of stars exactly, along its curve: set its start, speed and length, and the next waypoint is placed along the line;
 - one colouring for the whole video, with the brightness and the length/height colour scale held steady if you like;
-- fast: each part of the plane is rendered once and shared by the frames that show it (about 6 times faster for zooms), and neighbouring pixels share one search per tile, so a deep 1080p frame with auto coefficients in the hundreds (order 4) or tens of thousands (order 3) takes seconds rather than hours;
+- fast: each part of the plane is rendered once and shared by the frames that show it (about 6 times faster for zooms); a pan renders and colours only what comes into view, and shifts the rest (4 to 7 times faster again, measured); and neighbouring pixels share one search per tile, so a deep 1080p frame with auto coefficients in the hundreds (order 4) or tens of thousands (order 3) takes seconds rather than hours;
 - MP4 (H.264) and/or PNG frames, up to 4K, with optional anti-aliasing;
 - projects that save every setting, to render now, later, or from the command line;
 - pause a long render and resume it later, even after closing the program.
@@ -104,22 +106,24 @@ Each quadratic number has its own lattice, so each flower is different. The left
 - **Order 3 is the first free order.** A cubic with a complex pair of roots also has one real root r. The real part of the pair is (s − r)/2, where s = −b/a is rational and r is usually irrational, so the stars leave the lines. But there are few enough cubics that they still arrange themselves around the quadratic numbers, as their flowers. An order-3 image shows the structure of the quadratic numbers, drawn by the cubics around them.
 - **Higher orders become texture.** Many more polynomials fill the plane and drown out the individual flowers. The roots also drift towards the unit circle |z| = 1: by theorems of Erdős–Turán and Bilu, the roots of polynomials with small coefficients spread evenly around it as the degree grows. Near the circle, with tiny coefficients, a different structure appears: lacy fractals like the "dragon" sets of iterated function systems.
 
-### Lines of stars: strings of beads
+### Lines of stars: families of polynomials
 
 Stars often line up along curves. Around a flower they curve out of it like the field lines of a magnet, and at high orders the unit circle is a bright line.
 
-**Strings of beads.** Take a sequence of polynomials p, p + q, p + 2q, … with a small step q. Each member has a root, and from one member to the next the root moves along a smooth curve: the curve where p(z)/q(z) is a real number. So the sequence puts stars like beads along that curve. A step with small coefficients lets many members fit within the max coefficient, and similar sequences add beads to nearly the same curve, so the line shows.
+**Families.** Take two polynomials p and q, and all their mixes a·p + b·q for whole numbers a and b. Every member's roots lie on one curve: the curve where p(z)/q(z) is a real number. So the family puts its stars along that curve, and when it has many members with small coefficients the line shows. The simplest members are the bright stars on it; between them come the rest, in the order of the fractions b/a, like the rational numbers on the real line wrapped onto the curve. Zooming in shows ever more of them, and the step from one star to the next changes at every bright one.
 
-**The magnetic field around a flower.** Near a flower's centre β, the stars are about β − λ/μ, with μ on a grid (see the flowers above). A row of the grid is a string of beads whose step is β's quadratic times a small polynomial. Dividing by it bends the row into a circle through β. A whole family of parallel rows gives circles that all touch at β, smaller and smaller: the field lines of a magnet.
+**The magnetic field around a flower.** Near a flower's centre β, the stars are about β − λ/μ, with μ on a grid (see the flowers above). A row of the grid is a family p, p + q, p + 2q, … whose step is β's quadratic times a small polynomial. Dividing by it bends the row into a circle through β. A whole set of parallel rows gives circles that all touch at β, smaller and smaller: the field lines of a magnet.
 
-**The unit circle.** If p and q both read the same backwards (they are palindromic), p(z)/q(z) is real all round the unit circle, so their beads lie exactly on it.
+**The unit circle.** If p and q both read the same backwards (they are palindromic), p(z)/q(z) is real all round the unit circle, so their stars lie exactly on it.
 
 **Finding them.** The explorer finds these lines among the stars of the picture, rather than predicting them:
-- it looks for steps q that link many neighbouring stars;
-- it traces each curve across the view;
+- any two stars of a line span its family, so it looks for the families that many pairs of neighbouring stars share;
+- it traces each curve right across the view, through the bright stars on it;
 - it keeps a curve only if several times as many stars lie on it as would by chance.
 
-A video can pan exactly along one. The [developer guide](docs/DEVELOPER.md#lines-of-stars) has the details.
+**Mirrors.** Some lines can be predicted outright: for whole numbers a, b, c, polynomials built from (cx² + b) and (cx − a) have their roots in mirror-image pairs across the circle c|z|² − 2a·Re z − b = 0, and on it. The simplest are the unit circle, |z − 1| = 1 and Re z = 1/2, and a fan of them passes through every quadratic number. **⭕ Mirrors** draws the simplest in view, labelled with their equations.
+
+A video can pan exactly along either kind: you set its start, speed and length, and the waypoint it goes to is placed along the line. Waypoints inserted along the way show where it goes. The [developer guide](docs/DEVELOPER.md#lines-of-stars) has the details.
 
 ### Symmetries: every region is different, but motifs recur
 

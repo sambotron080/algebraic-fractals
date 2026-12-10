@@ -11,12 +11,22 @@
 //! ladder of values instead (`ladder`), each allowing a fixed proportion more
 //! polynomials than the one below, and each frame cross-fades between the two rungs
 //! either side of its own max coefficient.
+//!
+//! A patch is rendered in square *blocks* of its samples, each when a frame first needs
+//! it, and dropped once the next frame doesn't. A pan's patch then never has to be
+//! rendered whole: each frame renders only the blocks coming into view.
 
 use crate::common::MAX_COEF;
 use crate::video::{light_tables, BACK};
 use crate::colour::{colourise_with, Scale, Stats, Style};
 use crate::engine::{CoefSet, Region, Render};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// The side of a block of a patch's samples. A multiple of the engine's largest tile.
+pub const BLOCK: usize = 128;
+
+/// A block of a patch: (patch, block column, block row).
+pub type BlockKey = (usize, usize, usize);
 
 /// The max coefficients that patches are rendered at, up to (at least) `top`: every
 /// member of the set while consecutive members are more than a factor q apart, then
@@ -149,6 +159,165 @@ impl Patch {
         let im = (j0..j1).map(|j| (self.top - j as i64) as f64 * self.d).collect();
         (re, im)
     }
+
+    /// The blocks a window touches: block columns bi0..bi1 and rows bj0..bj1.
+    pub fn block_range(&self, (i0, i1, j0, j1): Window) -> Window {
+        (i0 / BLOCK, (i1.max(i0 + 1) - 1) / BLOCK + 1, j0 / BLOCK, (j1.max(j0 + 1) - 1) / BLOCK + 1)
+    }
+
+    /// The samples of the blocks bi0..bi1 x bj0..bj1 (the last ones cut short at the edges).
+    pub fn blocks_window(&self, (bi0, bi1, bj0, bj1): Window) -> Window {
+        (bi0 * BLOCK, (bi1 * BLOCK).min(self.w), bj0 * BLOCK, (bj1 * BLOCK).min(self.h))
+    }
+
+    /// The keys of the blocks a window touches, if this is patch `id`.
+    pub fn block_keys(&self, id: usize, win: Window) -> impl Iterator<Item = BlockKey> {
+        let (bi0, bi1, bj0, bj1) = self.block_range(win);
+        (bj0..bj1).flat_map(move |bj| (bi0..bi1).map(move |bi| (id, bi, bj)))
+    }
+}
+
+/// A few rectangles of blocks (bi0, bi1, bj0, bj1) that cover exactly the given blocks
+/// (bi, bj): runs along each row, joined with the same run on the rows below. The new
+/// blocks of a pan's frame are then one or two rectangles, each rendered in one go.
+pub fn rects(mut blocks: Vec<(usize, usize)>) -> Vec<Window> {
+    blocks.sort_unstable_by_key(|&(bi, bj)| (bj, bi));
+    blocks.dedup();
+    // runs along each row: (bj, bi0, bi1)
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    for (bi, bj) in blocks {
+        match runs.last_mut() {
+            Some(r) if r.0 == bj && r.2 == bi => r.2 += 1,
+            _ => runs.push((bj, bi, bi + 1)),
+        }
+    }
+    let mut out: Vec<Window> = Vec::new();
+    // the rectangles that reach the row above, by their columns
+    let mut open: HashMap<(usize, usize), usize> = HashMap::new();
+    for (bj, bi0, bi1) in runs {
+        match open.get(&(bi0, bi1)) {
+            Some(&r) if out[r].3 == bj => out[r].3 += 1,
+            _ => {
+                out.push((bi0, bi1, bj, bj + 1));
+                open.insert((bi0, bi1), out.len() - 1);
+            }
+        }
+    }
+    out
+}
+
+/// Copies a window of a patch out of its blocks: `get(bi, bj)` gives a block's values,
+/// `stride` per sample, row by row across the block.
+fn gather_rows<'a, T: Copy + 'a>(p: &Patch, (i0, i1, j0, j1): Window, stride: usize, get: impl Fn(usize, usize) -> &'a [T]) -> Vec<T> {
+    let mut out = Vec::with_capacity((i1 - i0) * (j1 - j0) * stride);
+    for j in j0..j1 {
+        let (bj, jl) = (j / BLOCK, j % BLOCK);
+        let mut i = i0;
+        while i < i1 {
+            let bi = i / BLOCK;
+            let (b0, b1, _, _) = p.blocks_window((bi, bi + 1, bj, bj + 1));
+            let end = i1.min(b1);
+            let row = jl * (b1 - b0);
+            out.extend_from_slice(&get(bi, bj)[(row + i - b0) * stride..(row + end - b0) * stride]);
+            i = end;
+        }
+    }
+    out
+}
+
+/// A window of patch `id`, from its rendered blocks (which must all be there): the
+/// same as cropping the whole patch's render.
+pub fn gather(p: &Patch, id: usize, win: Window, blocks: &HashMap<BlockKey, Render>) -> Render {
+    let t = blocks.get(&(id, win.0 / BLOCK, win.2 / BLOCK)).map_or(1, |b| b.nterms);
+    let (re_axis, im_axis) = p.axes(win);
+    Render {
+        width: win.1 - win.0,
+        height: win.3 - win.2,
+        nterms: t,
+        residual: gather_rows(p, win, 1, |bi, bj| &blocks[&(id, bi, bj)].residual[..]),
+        coeffs: gather_rows(p, win, t, |bi, bj| &blocks[&(id, bi, bj)].coeffs[..]),
+        re_axis,
+        im_axis,
+    }
+}
+
+/// A window of patch `id`'s colours (packed RGB), from its coloured blocks.
+pub fn gather_rgb(p: &Patch, id: usize, win: Window, colours: &HashMap<BlockKey, Vec<u8>>) -> Vec<u8> {
+    gather_rows(p, win, 3, |bi, bj| &colours[&(id, bi, bj)][..])
+}
+
+/// Splits `v` (values over the samples `rect` of patch `id`, `stride` per sample) into
+/// its blocks' values, and hands each to `put`.
+fn split<T: Copy>(p: &Patch, id: usize, rect: Window, v: &[T], stride: usize, mut put: impl FnMut(BlockKey, Window, Vec<T>)) {
+    let (i0, i1, j0, _) = p.blocks_window(rect);
+    let w = i1 - i0;
+    for bj in rect.2..rect.3 {
+        for bi in rect.0..rect.1 {
+            let b = p.blocks_window((bi, bi + 1, bj, bj + 1));
+            let mut out = Vec::with_capacity((b.1 - b.0) * (b.3 - b.2) * stride);
+            for j in b.2..b.3 {
+                let row = (j - j0) * w;
+                out.extend_from_slice(&v[(row + b.0 - i0) * stride..(row + b.1 - i0) * stride]);
+            }
+            put((id, bi, bj), b, out);
+        }
+    }
+}
+
+/// Renders the blocks of patch `id` that `win` touches and `blocks` doesn't have yet,
+/// with `render(re, im)`, a few rectangles of blocks at a time. Returns false if a
+/// render was stopped.
+pub fn fill_blocks<E>(
+    p: &Patch,
+    id: usize,
+    win: Window,
+    blocks: &mut HashMap<BlockKey, Render>,
+    mut render: impl FnMut(Vec<f64>, Vec<f64>) -> Result<Option<Render>, E>,
+) -> Result<bool, E> {
+    let missing: Vec<(usize, usize)> = p.block_keys(id, win).filter(|k| !blocks.contains_key(k)).map(|k| (k.1, k.2)).collect();
+    for rect in rects(missing) {
+        let (re, im) = p.axes(p.blocks_window(rect));
+        let Some(r) = render(re, im)? else { return Ok(false) };
+        let t = r.nterms;
+        let mut residual = HashMap::new();
+        split(p, id, rect, &r.residual, 1, |k, _, v| {
+            residual.insert(k, v);
+        });
+        split(p, id, rect, &r.coeffs, t, |k, b, coeffs| {
+            let (re_axis, im_axis) = p.axes(b);
+            let residual = residual.remove(&k).unwrap_or_default();
+            blocks.insert(k, Render { width: b.1 - b.0, height: b.3 - b.2, nterms: t, re_axis, im_axis, residual, coeffs });
+        });
+    }
+    Ok(true)
+}
+
+/// Colours the blocks of patch `id` that `win` touches and `colours` doesn't have yet
+/// (all rendered, in `blocks`) with `style` on `scale`, a few rectangles at a time.
+/// A sample's colour depends only on its render and the scale, so a frame made from
+/// these is the same as colouring the frame's window on that scale.
+pub fn colour_blocks(
+    p: &Patch,
+    id: usize,
+    win: Window,
+    blocks: &HashMap<BlockKey, Render>,
+    colours: &mut HashMap<BlockKey, Vec<u8>>,
+    style: &Style,
+    scale: &Scale,
+) {
+    let missing: Vec<(usize, usize)> = p.block_keys(id, win).filter(|k| !colours.contains_key(k)).map(|k| (k.1, k.2)).collect();
+    for rect in rects(missing) {
+        let r = gather(p, id, p.blocks_window(rect), blocks);
+        let rgb = colourise_with(&r, &Stats::values(&r), style, scale);
+        split(p, id, rect, &rgb, 3, |k, _, v| {
+            colours.insert(k, v);
+        });
+    }
+}
+
+/// Keeps only the blocks in `keep`.
+pub fn drop_blocks<T>(blocks: &mut HashMap<BlockKey, T>, keep: &HashSet<BlockKey>) {
+    blocks.retain(|k, _| keep.contains(k));
 }
 
 /// The patches a video needs, and for each frame, the patches it's made from (with
@@ -166,8 +335,10 @@ pub struct PatchPlan {
 /// Each patch serves consecutive frames at one max coefficient. It's extended to the
 /// next frame (growing to cover it, and getting finer if that needs it) as long as that
 /// lowers its pixels per frame and keeps it within `cap` pixels. In a zoom by a factor Z,
-/// a patch needs ZÂ² times a frame's pixels, for frames âˆ ln Z, which is cheapest per
-/// frame at Z = âˆše â‰ˆ 1.65; in a pan it keeps growing until the cap.
+/// a patch needs Z² times a frame's pixels, for frames ∝ ln Z, which is cheapest per
+/// frame at Z = √e ≈ 1.65. A frame that needs the patch's own spacing (as every frame
+/// of a pan does) always extends it, however big it gets: the patch is rendered in
+/// blocks, only where frames need them, so its size costs nothing.
 pub fn plan(n: usize, need: impl Fn(usize) -> (Geom, f64, Vec<(i32, f64)>), cap: usize) -> PatchPlan {
     let mut patches: Vec<Patch> = Vec::new();
     let mut uses = Vec::with_capacity(n);
@@ -187,7 +358,8 @@ pub fn plan(n: usize, need: impl Fn(usize) -> (Geom, f64, Vec<(i32, f64)>), cap:
                 let bigger = Patch::covering(m, ext2, p.d.min(d), p.first, k);
                 let frames = (p.last - p.first + 1) as f64;
                 let cheaper = (bigger.pixels() as f64 / (frames + 1.0)) <= p.pixels() as f64 / frames;
-                (bigger.pixels() <= cap && cheaper).then_some((id, bigger, ext2))
+                let same_spacing = (d - p.d).abs() <= 1e-6 * p.d;
+                (same_spacing || (bigger.pixels() <= cap && cheaper)).then_some((id, bigger, ext2))
             });
             let id = match extended {
                 Some((id, p, ext)) => {
@@ -262,20 +434,28 @@ fn box_weights(src: &[f64], d: f64, start: f64, step: f64, n: usize) -> Vec<Vec<
 /// to `out` (linear RGB, g.w * g.h * 3).
 pub fn add_frame(r: &Render, st: &Stats, g: &Geom, style: &Style, scale: &Scale, weight: f32, out: &mut [f32]) {
     let rgb = colourise_with(r, st, style, scale);
+    average_down(&rgb, &r.re_axis, &r.im_axis, g, weight, out);
+}
+
+/// Averages colours (packed RGB at the sample points `re_axis` x `im_axis` of a window
+/// of a patch covering frame `g`) down to the frame's pixels in linear light, and adds
+/// them times `weight` to `out` (linear RGB, g.w * g.h * 3).
+pub fn average_down(rgb: &[u8], re_axis: &[f64], im_axis: &[f64], g: &Geom, weight: f32, out: &mut [f32]) {
     let (lin, _) = light_tables();
+    let (sw, sh) = (re_axis.len(), im_axis.len());
     // the sample spacing (a patch's grid is square, but a frame's own isn't quite)
-    let dsx = if r.width > 1 { r.re_axis[1] - r.re_axis[0] } else { g.dx() };
-    let dsy = if r.height > 1 { r.im_axis[0] - r.im_axis[1] } else { dsx };
-    let dsx = if r.width > 1 { dsx } else { dsy };
-    let wx = box_weights(&r.re_axis, dsx, g.re.0, g.dx(), g.w);
-    let neg_im: Vec<f64> = r.im_axis.iter().map(|v| -v).collect();
+    let dsx = if sw > 1 { re_axis[1] - re_axis[0] } else { g.dx() };
+    let dsy = if sh > 1 { im_axis[0] - im_axis[1] } else { dsx };
+    let dsx = if sw > 1 { dsx } else { dsy };
+    let wx = box_weights(re_axis, dsx, g.re.0, g.dx(), g.w);
+    let neg_im: Vec<f64> = im_axis.iter().map(|v| -v).collect();
     let wy = box_weights(&neg_im, dsy, -g.im.1, g.dy(), g.h);
-    let (sw, w) = (r.width, g.w);
+    let w = g.w;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
 
     // across: each source row -> w pixels
-    let mut across = vec![0f32; r.height * w * 3];
-    let rows_per = r.height.div_ceil(threads).max(1);
+    let mut across = vec![0f32; sh * w * 3];
+    let rows_per = sh.div_ceil(threads).max(1);
     std::thread::scope(|s| {
         for (chunk, part) in across.chunks_mut(rows_per * w * 3).enumerate() {
             let (rgb, lin, wx) = (&rgb, &lin, &wx);
@@ -401,6 +581,62 @@ mod tests {
             assert!(re[0] - patch.d / 2.0 <= x0 && re[re.len() - 1] + patch.d / 2.0 >= x1, "frame {k}");
             assert!(im[im.len() - 1] - patch.d / 2.0 <= y0 && im[0] + patch.d / 2.0 >= y1, "frame {k}");
         }
+    }
+
+    /// The rectangles cover exactly the blocks asked for, in few pieces.
+    #[test]
+    fn rectangles_of_blocks() {
+        // an L: a column on the right and a row along the bottom, plus a stray block
+        let mut want: Vec<(usize, usize)> = (0..6).map(|j| (9, j)).chain((3..10).map(|i| (i, 6))).collect();
+        want.push((0, 0));
+        let rs = rects(want.clone());
+        assert!(rs.len() <= 3, "{rs:?}");
+        let mut got: Vec<(usize, usize)> = rs.iter().flat_map(|&(i0, i1, j0, j1)| (j0..j1).flat_map(move |j| (i0..i1).map(move |i| (i, j)))).collect();
+        got.sort_unstable();
+        want.sort_unstable();
+        want.dedup();
+        assert_eq!(got, want);
+    }
+
+    /// A pan at one zoom is one patch however far it goes, rendered block by block only
+    /// where the frames go (far less than the rectangle around a diagonal pan), and
+    /// windows gathered from the blocks are the whole patch's render cropped.
+    #[test]
+    fn pans_render_only_what_comes_into_view() {
+        let (w, h, n) = (384, 216, 200);
+        // diagonally, 2% of a frame height per frame each way
+        let g =|k: usize| geom(0.1 + k as f64 * 0.002, 0.3 + k as f64 * 0.002, 0.05, w, h);
+        let need = |k: usize| (g(k), g(k).dx().min(g(k).dy()), vec![(6, 1.0)]);
+        let p = plan(n, need, w * h * 6);
+        assert_eq!(p.patches.len(), 1);
+        let patch = &p.patches[0];
+        // render the blocks as make.rs does, counting the samples
+        let plan_ = Plan::new(3, &Coefs::ints(6), false).unwrap();
+        let mut blocks = HashMap::new();
+        let mut rendered = 0;
+        for k in 0..n {
+            let win = patch.window(&g(k));
+            fill_blocks(patch, 0, win, &mut blocks, |re, im| {
+                rendered += re.len() * im.len();
+                Ok::<_, ()>(render_axes(&plan_, re, im, 2, &Default::default(), &Default::default()))
+            })
+            .unwrap();
+            if k % 50 == 0 {
+                let whole = render_axes(&plan_, patch.axes(win).0, patch.axes(win).1, 2, &Default::default(), &Default::default()).unwrap();
+                let got = gather(patch, 0, win, &blocks);
+                assert_eq!((got.width, got.height, &got.re_axis, &got.im_axis), (whole.width, whole.height, &whole.re_axis, &whole.im_axis));
+                assert_eq!((got.residual, got.coeffs), (whole.residual, whole.coeffs), "frame {k}");
+            }
+            let next: HashSet<BlockKey> = if k + 1 < n { patch.block_keys(0, patch.window(&g(k + 1))).collect() } else { HashSet::new() };
+            drop_blocks(&mut blocks, &next);
+        }
+        // the frames (0.178 x 0.1) move 0.4 each way: they sweep 0.018 + 0.4 x 0.1 +
+        // 0.4 x 0.178 = 7.2 frames' worth, inside a rectangle of 16. Blocks reach up to
+        // BLOCK - 1 samples past the frames, a lot at this small size.
+        let frame = (w * h) as f64;
+        eprintln!("{:.1} frames rendered, the rectangle around them {:.1}", rendered as f64 / frame, patch.pixels() as f64 / frame);
+        assert!((rendered as f64) < 11.0 * frame, "{rendered}");
+        assert!((rendered as f64) < 0.7 * patch.pixels() as f64);
     }
 
     /// With the patch's grid exactly the frame's, a frame is the direct render's colours.

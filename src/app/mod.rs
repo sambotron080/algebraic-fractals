@@ -1,6 +1,7 @@
 //! The app's windows: the explorer (the main window, with its popups) and the video window.
 
 pub mod explore;
+pub mod fly;
 pub mod popups;
 pub mod video;
 pub mod widgets;

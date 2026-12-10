@@ -54,11 +54,14 @@ DEVELOPER.md has the full table. In brief:
   middle, lattice search, tiles). It is the speed-critical core, and its results must
   match a brute-force search exactly. Tests check this; keep them passing and add one
   for any new search option.
-- **`src/lines.rs`:** lines of stars. It finds progressions p + t·q among a render's
-  stars, traces their root loci, and provides `LocusPath` for videos that follow a line.
+- **`src/lines.rs`:** lines of stars. It finds planes of polynomials (all a·p + b·q),
+  whose roots share one curve, among a render's stars, traces those curves, and provides
+  `LocusPath` for videos that follow a line. `src/mirrors.rs` predicts the simple mirror
+  circles (the unit circle and the like) and traces them as lines the same way.
 - **`src/video/`:** zoom paths, frame rendering, the project format and reuse of frames.
 - **`src/app/`:** the GUI. `explore.rs` is the main window, `video.rs` the video window,
-  and `popups.rs` and `widgets.rs` the shared parts.
+  `fly.rs` flying with the keyboard (tiles rendered around the view), and `popups.rs`
+  and `widgets.rs` the shared parts.
 - **`src/bin/algfrac.rs`:** the command line.
 - **File formats:**
   - `.algf` render data (`algf.rs`), saved renders (`saved.rs`), video projects

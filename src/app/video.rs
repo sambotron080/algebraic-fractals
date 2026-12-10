@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 /// Thumbnail heights: small, medium, large.
 const THUMB_HEIGHTS: [usize; 3] = [90, 135, 180];
+/// Why a waypoint at the end of a pan along a line can't be set by hand.
+const PLACED_BY_LINE: &str = "That waypoint is placed along the line the pan to it follows: set the pan's speed and length instead";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -188,10 +190,10 @@ pub struct VideoWindow {
     follow_job: Option<FollowJob>,
 }
 
-/// Looking for the line of stars through segment `seg`'s waypoints (as they were).
+/// Looking for the line of stars through segment `seg`'s first waypoint (as it was).
 struct FollowJob {
     seg: usize,
-    stops: (View, View),
+    start: View,
     rx: mpsc::Receiver<Result<algfrac::lines::LocusPath, String>>,
     cancel: Arc<AtomicBool>,
 }
@@ -369,25 +371,27 @@ impl VideoWindow {
 
     // ---- following a line of stars ----
 
-    /// Starts looking for the line of stars for segment i to follow (in the background:
-    /// it renders a small patch around waypoint i).
-    fn find_follow(&mut self, i: usize, shared: &Shared) {
+    /// Starts looking for the line of stars through waypoint i for segment i to follow,
+    /// heading along `heading` for `seconds` (in the background: it renders a small
+    /// patch around waypoint i).
+    fn find_follow(&mut self, i: usize, shared: &Shared, heading: (f64, f64), seconds: f64) {
         if let Some(j) = self.follow_job.take() {
             j.cancel.store(true, Ordering::Relaxed);
         }
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let length = self.project.line_length(i, seconds);
         let (p, c2, threads, ctx) = (self.project.clone(), cancel.clone(), shared.threads, shared.ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(p.find_follow(i, threads, &c2));
+            let _ = tx.send(p.find_follow(i, heading, length, threads, &c2));
             repaint_now(&ctx);
         });
-        let stops = (self.project.frames.path.stops[i], self.project.frames.path.stops[i + 1]);
-        self.follow_job = Some(FollowJob { seg: i, stops, rx, cancel });
-        self.say(format!("Looking for a line of stars through waypoints {} and {}...", i + 1, i + 2));
+        let start = self.project.frames.path.stops[i];
+        self.follow_job = Some(FollowJob { seg: i, start, rx, cancel });
+        self.say(format!("Looking for a line of stars through waypoint {}...", i + 1));
     }
 
-    /// Takes the line found, if the waypoints haven't moved meanwhile.
+    /// Takes the line found, if the waypoint hasn't moved meanwhile.
     fn poll_follow(&mut self) {
         let Some(job) = &self.follow_job else { return };
         let res = match job.rx.try_recv() {
@@ -397,14 +401,43 @@ impl VideoWindow {
         };
         let job = self.follow_job.take().unwrap();
         let p = &self.project.frames.path;
-        let same = job.seg + 1 < p.stops.len() && (p.stops[job.seg], p.stops[job.seg + 1]) == job.stops;
+        if job.seg + 1 >= p.stops.len() || p.stops[job.seg] != job.start {
+            return; // moved meanwhile: the path tab looks again
+        }
         match res {
-            Ok(_) if !same => self.say("The waypoints moved while looking for a line: tick follow line again"),
             Ok(line) => {
                 let s = self.project.set_follow(job.seg, Some(line));
                 self.say(s);
             }
-            Err(e) => self.say(e),
+            Err(e) => {
+                self.project.set_follow(job.seg, None);
+                self.say(format!("{e}: the pan from it goes straight"));
+            }
+        }
+    }
+
+    /// Whether waypoint i is placed by the line the pan to it follows.
+    fn placed_by_line(&self, i: usize) -> bool {
+        self.project.placed_by_line(i)
+    }
+
+    /// Keeps the waypoints at the ends of the lines followed (`tidy_lines`): when the
+    /// start of a run of them has moved, looks for the line through it again (heading the
+    /// same way, as long as before). `before` is each segment's length in seconds before
+    /// this frame's edits.
+    fn keep_on_lines(&mut self, shared: &Shared, before: &[f64]) {
+        if self.follow_job.is_some() {
+            return; // one at a time
+        }
+        let (refind, notes) = self.project.tidy_lines(before);
+        if let Some(n) = notes.into_iter().last() {
+            self.say(n);
+        }
+        if let Some(i) = refind {
+            let Some(l) = self.project.frames.path.follows(i) else { return };
+            let (s, h) = (l.start(), l.point_at(0.01));
+            let secs = before.get(i).copied().unwrap_or_else(|| self.project.seconds(i));
+            self.find_follow(i, shared, (h.0 - s.0, h.1 - s.1), secs);
         }
     }
 
@@ -510,7 +543,7 @@ impl VideoWindow {
     /// The waypoints' levels from the thumbnails, if they're all up to date.
     fn thumb_levels(&self, wanted: &[LevelsKey]) -> Vec<WaypointLevels> {
         let fresh = self.strip.thumbs.len() == wanted.len() && self.strip.thumbs.iter().zip(wanted).all(|(t, k)| t.key.as_ref() == Some(k));
-        if !fresh || !self.project.colouring.needs_levels() {
+        if !fresh || !self.project.colouring.needs_levels(&self.project.frames.path) {
             return Vec::new();
         }
         self.strip.thumbs.iter().map(|t| t.renders.iter().map(|(_, st, w)| (st.levels(), *w)).collect()).collect()
@@ -560,7 +593,7 @@ impl VideoWindow {
         // measured before, from this frame, or rendered after it
         let mut ends = Vec::new();
         let mut extra: Vec<Vec<Job>> = Vec::new();
-        if self.project.colouring.needs_levels() {
+        if self.project.colouring.needs_levels(&self.project.frames.path) {
             for j in 0..frames.path.stops.len() {
                 let key = frames.levels_key(&ladder, j);
                 let end = if key.2 == jobs {
@@ -688,7 +721,7 @@ impl VideoWindow {
         }
         let same_path = pv.frames.path.stops.len() == self.project.len();
         let levels = match &pv.held {
-            Some(l) if same_path && c.needs_levels() => l.clone(),
+            Some(l) if same_path && c.needs_levels(&pv.frames.path) => l.clone(),
             _ => Vec::new(),
         };
         let rgb = c.frame(&pv.frames, pv.k, &pv.renders, &levels);
@@ -700,7 +733,7 @@ impl VideoWindow {
     /// video needs. Worked out in the background, since it runs a few searches.
     fn update_estimate(&mut self, shared: &Shared) {
         let Some(spw) = self.secs_per_work else { return };
-        let (f, levels) = (&self.project.frames, self.project.colouring.needs_levels());
+        let (f, levels) = (&self.project.frames, self.project.colouring.needs_levels(&self.project.frames.path));
         if self.estimate.as_ref().is_some_and(|e| e.0 == *f && e.1 == levels) {
             return;
         }
@@ -749,7 +782,7 @@ impl VideoWindow {
         let mut v = VideoSettings::of(p, shared.threads);
         // the waypoints' levels already measured by the frame preview (the rest are
         // measured when the render starts)
-        if p.colouring.needs_levels() {
+        if p.colouring.needs_levels(&p.frames.path) {
             let f = &v.frames;
             let ladder = f.ladder();
             v.levels = (0..f.path.stops.len())
@@ -766,7 +799,7 @@ impl VideoWindow {
         let (tx, rx) = mpsc::channel();
         // the time left needs each frame's estimated time, which runs a few searches
         let (f2, spw, tx2, ctx2) = (v.frames.clone(), self.secs_per_work.unwrap_or(1e-9), tx.clone(), shared.ctx.clone());
-        let levels = p.colouring.needs_levels();
+        let levels = p.colouring.needs_levels(&p.frames.path);
         std::thread::spawn(move || {
             let est_done = f2.frame_secs(spw, levels).into_iter().scan(0.0, |t, s| {
                 *t += s;
@@ -854,6 +887,8 @@ impl VideoWindow {
         self.colour_strip(ctx);
         self.colour_preview(ctx);
         let busy = self.rendering();
+        // the segments' lengths before this frame's edits, for the lines followed
+        let before: Vec<f64> = (0..self.project.len().saturating_sub(1)).map(|i| self.project.seconds(i)).collect();
         if !busy && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
             let name = self.project.name.clone();
             self.save(&name);
@@ -895,6 +930,9 @@ impl VideoWindow {
                 Tab::Output => self.output_tab(ui),
             });
         });
+        if !busy && before.len() + 1 == self.project.len() {
+            self.keep_on_lines(shared, &before);
+        }
         self.questions(ctx, shared);
     }
 
@@ -989,7 +1027,7 @@ impl VideoWindow {
         let px = (f.width() * f.height) as f64;
         let mb = if o.format.mp4() { px * QUALITY[o.quality].2 / 8.0 * n as f64 / 1e6 } else { 0.0 } + if o.format.png() { px * 4.0 * n as f64 / 1e6 } else { 0.0 };
         let summary = format!("{n} frames · {} at {} fps · {} x {}", duration_text(n as f64 / o.fps as f64), o.fps, f.width(), f.height);
-        let levels = self.project.colouring.needs_levels();
+        let levels = self.project.colouring.needs_levels(&self.project.frames.path);
         let time = self.estimate.as_ref().filter(|(ef, el, _)| ef == f && *el == levels).map(|e| e.2);
         let (mut start, mut stop, mut resume, mut restart) = (false, false, false, false);
         // a paused video: its progress, and whether the project has changed since
@@ -1082,7 +1120,9 @@ with the settings it was started with", done + 1))
                 .collect();
         }
         let fps = self.project.output.fps as f64;
+        let before: Vec<f64> = (0..n - 1).map(|i| self.project.seconds(i)).collect();
         let mut op: Option<Box<dyn FnOnce(&mut VideoProject) -> Option<usize>>> = None;
+        let mut bad = false; // a centre or half-width that can't be read
         egui::Grid::new("waypoints").num_columns(9).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
             for h in ["#", "name", "centre", "half-width", "pan to the next", "keep flower size", "follow line", "to the next", ""] {
                 ui.strong(h);
@@ -1094,24 +1134,35 @@ with the settings it was started with", done + 1))
                     self.select(i);
                 }
                 ui.add_sized([110.0, 20.0], egui::TextEdit::singleline(&mut self.project.names[i]));
+                let placed = self.placed_by_line(i);
                 let (c, h, _) = &mut self.edits[i];
-                let rc = ui.add_sized([250.0, 20.0], egui::TextEdit::singleline(c)).on_hover_text("A complex number, e.g. 0.5+0.8i, -1.2-3e-4i, 2i or 0.5, 0.8");
+                let rc = ui
+                    .add_enabled_ui(!placed, |ui| ui.add_sized([250.0, 20.0], egui::TextEdit::singleline(c)))
+                    .inner
+                    .on_hover_text("A complex number, e.g. 0.5+0.8i, -1.2-3e-4i, 2i or 0.5, 0.8")
+                    .on_disabled_hover_text(PLACED_BY_LINE);
                 let rh = ui
-                    .add_sized([150.0, 20.0], egui::TextEdit::singleline(h))
-                    .on_hover_text("Half the frame's height (the explorer's half-width).\nWidescreen frames show more at the sides.");
+                    .add_enabled_ui(!placed, |ui| ui.add_sized([150.0, 20.0], egui::TextEdit::singleline(h)))
+                    .inner
+                    .on_hover_text("Half the frame's height (the explorer's half-width).\nWidescreen frames show more at the sides.")
+                    .on_disabled_hover_text("The pan along a line keeps the half-width of the waypoint it starts from");
                 if rc.has_focus() || rh.has_focus() {
                     self.sel = i;
                 }
                 let parsed = parse_complex(c).zip(h.trim().parse::<f64>().ok().filter(|h| h.is_finite() && *h > 0.0));
+                // (only text just typed moves the waypoint: other edits may have moved it
+                // this frame, and the text catches up next frame)
+                let typed = rc.changed() || rh.changed();
                 match parsed {
                     Some(((cr, ci), hw)) => {
                         let v = View { cr, ci, hw };
-                        if v != self.project.frames.path.stops[i] {
+                        if typed && !placed && v != self.project.frames.path.stops[i] {
                             self.project.frames.path.stops[i] = v;
                             self.edits[i].2 = v; // keep the text as typed
                         }
                     }
                     None => {
+                        bad = true;
                         ui.painter().rect_stroke(rc.rect.union(rh.rect), 2.0, Stroke::new(1.0_f32, Color32::LIGHT_RED), egui::StrokeKind::Outside);
                     }
                 }
@@ -1129,6 +1180,10 @@ with the settings it was started with", done + 1))
                     {
                         self.project.frames.path.pan.resize(n - 1, algfrac::video::DEFAULT_PAN);
                         self.project.frames.path.pan[i] = pct / 100.0;
+                        // along a line: as long as before, so further along it
+                        if self.project.frames.path.follows(i).is_some() && !self.project.set_line_seconds(i, before[i]) {
+                            self.say("The line can't be followed that far");
+                        }
                     }
                     let mut keep = self.project.frames.path.keeps_flower(i);
                     if ui
@@ -1148,22 +1203,31 @@ with the settings it was started with", done + 1))
                     let mut follow = line.is_some() || looking;
                     let tip = match line {
                         Some(l) => format!(
-                            "The pan to the next waypoint follows a line of stars (the roots of the polynomials p + t·q\n\
-                             for q = {}, {} of them on the way). Untick to go straight.",
-                            algfrac::lines::poly_text(&l.pencil.q),
-                            l.beads()
+                            "The pan from this waypoint follows a line of stars: the roots of the polynomials\n\
+                             {} for whole numbers a and b. The next waypoint is placed along it:\n\
+                             set the pan's speed and its length in seconds. Untick to go straight.",
+                            l.pencil.text()
                         ),
-                        None if looking => "Looking for a line of stars through both waypoints...".to_string(),
-                        None => "Make the pan to the next waypoint follow a line of stars through both waypoints,\n\
-                                 moving both exactly onto it. Put them on the line first: in the explorer, turn on\n\
-                                 📐 Lines, right-click on the line → Centre on the line here, then Set to the explorer's\n\
-                                 view. The finish only has to be within a tenth of a frame height of the same line."
+                        None if looking => "Looking for a line of stars through this waypoint...".to_string(),
+                        None => "Make the pan from this waypoint follow the line of stars through it, heading towards\n\
+                                 the next waypoint. The next waypoint is then placed along the line for you: just set\n\
+                                 the pan's speed and its length in seconds. Put this waypoint on a line first: in the\n\
+                                 explorer, turn on 📐 Lines, right-click on the line → Centre on the line here, then\n\
+                                 Set to the explorer's view (or right-click → Pan video along this line)."
                             .to_string(),
                     };
                     let resp = ui.checkbox(&mut follow, "").on_hover_text(tip);
                     if resp.changed() {
-                        if follow {
-                            self.find_follow(i, shared);
+                        if follow && self.project.placed_by_line(i) {
+                            // carries on along the line the pan before follows
+                            if self.project.continue_line(i, before[i]) {
+                                self.say(format!("The pan from waypoint {} carries on along the line", i + 1));
+                            } else {
+                                self.say("The line can't be followed any further");
+                            }
+                        } else if follow {
+                            let (a, b) = (self.project.frames.path.stops[i], self.project.frames.path.stops[i + 1]);
+                            self.find_follow(i, shared, (b.cr - a.cr, b.ci - a.ci), before[i]);
                         } else {
                             if let Some(j) = self.follow_job.take() {
                                 j.cancel.store(true, Ordering::Relaxed);
@@ -1173,7 +1237,23 @@ with the settings it was started with", done + 1))
                         }
                     }
                     let steps = self.project.frames.path.steps(i);
-                    ui.weak(format!("{steps} frames ({})", duration_text(steps as f64 / fps)));
+                    if self.project.frames.path.follows(i).is_some() {
+                        let mut secs = steps as f64 / fps;
+                        let drag = egui::DragValue::new(&mut secs).range(1.0 / fps..=3600.0).speed(0.05).max_decimals(2).suffix(" s");
+                        let r = ui
+                            .horizontal(|ui| {
+                                let r = ui.add(drag);
+                                ui.weak(format!("{steps} frames"));
+                                r
+                            })
+                            .inner
+                            .on_hover_text("How long the pan along the line lasts: the next waypoint moves along the line to suit");
+                        if r.changed() && !self.project.set_line_seconds(i, secs) {
+                            self.say("The line can't be followed that far");
+                        }
+                    } else {
+                        ui.weak(format!("{steps} frames ({})", duration_text(steps as f64 / fps)));
+                    }
                 } else {
                     ui.label("");
                     ui.label("");
@@ -1203,24 +1283,23 @@ with the settings it was started with", done + 1))
                 ui.end_row();
             }
         });
-        if (0..n).any(|i| self.edits[i].2 != self.project.frames.path.stops[i]) {
+        if bad {
             ui.colored_label(Color32::LIGHT_RED, "can't read a centre or half-width (highlighted)");
-        }
-        let off: Vec<String> = (0..n).filter(|&j| self.project.off_line(j) > 1.0).map(|j| format!("{}", j + 1)).collect();
-        if !off.is_empty() {
-            ui.weak(format!(
-                "Waypoint {} is more than a frame height off the line its pan follows: tick follow line off and on again to put it back",
-                off.join(", ")
-            ));
         }
         ui.add_space(6.0);
         let sel = self.sel.min(n - 1);
         let here = explorer.current_view();
+        let placed = self.placed_by_line(sel);
         ui.horizontal_wrapped(|ui| {
             if ui.button("➕ Add the explorer's view").on_hover_text("A new waypoint after the selected one, with the view the explorer is showing").clicked() {
                 op = Some(Box::new(move |p| Some(p.add_after(sel, "explorer view", here))));
             }
-            if ui.button("Set to the explorer's view").on_hover_text("Give the selected waypoint the view the explorer is showing").clicked() {
+            if ui
+                .add_enabled(!placed, egui::Button::new("Set to the explorer's view"))
+                .on_hover_text("Give the selected waypoint the view the explorer is showing")
+                .on_disabled_hover_text(PLACED_BY_LINE)
+                .clicked()
+            {
                 op = Some(Box::new(move |p| {
                     p.frames.path.stops[sel] = here;
                     Some(sel)
@@ -1235,8 +1314,9 @@ with the settings it was started with", done + 1))
                 op = Some(Box::new(move |p| Some(p.insert_halfway(sel))));
             }
             if ui
-                .button("Centre on flower")
+                .add_enabled(!placed, egui::Button::new("Centre on flower"))
                 .on_hover_text("Move the selected waypoint's centre exactly onto the simplest quadratic number within half a\nframe height: the centre of the largest flower there.")
+                .on_disabled_hover_text(PLACED_BY_LINE)
                 .clicked()
             {
                 let s = self.project.centre_on_flower(sel);
@@ -1702,7 +1782,11 @@ with the settings it was started with", done + 1))
             return;
         }
         if let Some(i) = set_here {
-            self.project.frames.path.stops[i] = explorer.current_view();
+            if self.placed_by_line(i) {
+                self.say(PLACED_BY_LINE);
+            } else {
+                self.project.frames.path.stops[i] = explorer.current_view();
+            }
         }
         if let Some(i) = insert {
             let j = self.project.insert_halfway(i);

@@ -157,6 +157,35 @@ impl ZoomPath {
         }
     }
 
+    /// Whether segment i pans without zooming.
+    pub fn pans(&self, i: usize) -> bool {
+        i + 1 < self.stops.len() && !zooms(self.stops[i], self.stops[i + 1])
+    }
+
+    /// The run of pans frame `k` is in, as its first and last waypoints (a waypoint
+    /// between a pan and a zoom counts as part of the pan); None in a zoom.
+    pub fn pan_run(&self, k: usize) -> Option<(usize, usize)> {
+        if self.stops.len() < 2 {
+            return None;
+        }
+        let (i, _) = self.locate(k);
+        let seg = if self.pans(i) {
+            i
+        } else if i > 0 && k == self.stop_frame(i) && self.pans(i - 1) {
+            i - 1
+        } else {
+            return None;
+        };
+        let (mut a, mut b) = (seg, seg);
+        while a > 0 && self.pans(a - 1) {
+            a -= 1;
+        }
+        while self.pans(b + 1) {
+            b += 1;
+        }
+        Some((a, b + 1))
+    }
+
     /// The frame number of every stop, as f64 (for interpolating along the video).
     pub fn stop_frames(&self) -> Vec<f64> {
         (0..self.stops.len()).map(|i| self.stop_frame(i) as f64).collect()

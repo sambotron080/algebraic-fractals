@@ -2,14 +2,14 @@
 //! automatic max coefficients at the waypoints (`auto_maxes`), and the time each frame
 //! takes to render (`Frames::frame_secs`).
 
-use super::reuse::{self, rung_between, Geom, PatchPlan};
+use super::reuse::{self, rung_between, BlockKey, Geom, PatchPlan};
 use super::{cross_fade, downsample, fade_between, frame_region, frame_width, held_scale, max_at, ZoomPath};
 use crate::colour::{colourise_with, transform_rgb, ColourBy, Levels, Scale, Stats, Style};
 use crate::common::{choose_auto, View, MAX_COEF};
 use crate::density::Predictor;
 use crate::engine::{work_per_pixel, Coefs, Plan, Region, Render};
 use crate::numberline;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Frame heights offered; the width follows from the shape.
 pub const HEIGHTS: [usize; 6] = [360, 480, 720, 1080, 1440, 2160];
@@ -25,6 +25,15 @@ pub const PATCH_FRAMES: usize = 6;
 /// When reusing renders, the steps the max coefficient moves in: (name, ln of how many
 /// times as many polynomials each step allows), so 13%, 28% or 65% more.
 pub const COEF_STEPS: [(&str, f64); 3] = [("fine", 0.125), ("medium", 0.25), ("coarse", 0.5)];
+
+/// The time per rendered pixel of a frame's work after the search, for each render it's
+/// made from: the percentiles, colouring, averaging down and encoding (measured on 12
+/// cores, 720p).
+const FRAME_SECS: f64 = 40e-9;
+/// The same for a pan's frame made from samples already coloured (gathering them and
+/// averaging down), and the time to colour a sample once.
+const PAN_FRAME_SECS: f64 = 3e-9;
+const COLOUR_SECS: f64 = 30e-9;
 
 /// One render a frame needs: max coefficient, sample points (real axis, imaginary axis,
 /// top first), and weight in the frame's cross-fade.
@@ -247,9 +256,11 @@ impl Frames {
 
     /// The rough time each frame takes, in seconds, given the time per unit of search
     /// work (pixels x steps per pixel) measured by a preview. With reuse, a frame's time
-    /// includes the patches first needed by it, which are rendered then. Each frame also
-    /// gets the time for the rest of the work: the percentiles, colouring, averaging down
-    /// and encoding, which measured about 40 ns per pixel per render (12 cores, 720p).
+    /// includes the blocks of patches first needed by it, which are rendered then. Each
+    /// frame also gets the time for the rest of the work: the percentiles, colouring,
+    /// averaging down and encoding (`FRAME_SECS` per pixel per render), or on a pan with
+    /// reuse, averaging down (`PAN_FRAME_SECS`) and colouring the new blocks
+    /// (`COLOUR_SECS` per sample).
     /// Deep views are cheaper than their steps suggest, because tiles share the search
     /// (engine::work_per_pixel); that is measured on up to SAMPLES renders and
     /// interpolated between them. With `waypoint_levels`, the waypoints' frames are
@@ -260,15 +271,40 @@ impl Frames {
         let mut plans: HashMap<i32, Option<Plan>> = HashMap::new();
         let px = (self.width() * self.height * self.aa * self.aa) as f64;
         let needs: Vec<Vec<(i32, f64)>> = (0..self.count()).map(|k| self.needs(&ladder, k)).collect();
-        let mut secs: Vec<f64> = needs.iter().map(|n| 40e-9 * px * n.len() as f64).collect();
+        // a pan's frames with reuse are made from samples coloured once (see make.rs)
+        let pan = |k: usize| self.reuse && self.path.pan_run(k).is_some();
+        let mut secs: Vec<f64> = needs.iter().enumerate().map(|(k, n)| if pan(k) { PAN_FRAME_SECS } else { FRAME_SECS } * px * n.len() as f64).collect();
         // the renders: (frame that needs it first, max coefficient, pixels, its sample points)
         type Axes<'a> = Box<dyn Fn() -> (Vec<f64>, Vec<f64>) + 'a>;
         let renders: Vec<(usize, i32, f64, Axes)> = if self.reuse {
-            self.patch_plan(&ladder)
-                .patches
-                .into_iter()
-                .map(|p| (p.first, p.max, p.pixels() as f64, Box::new(move || p.axes(p.all())) as Axes))
-                .collect()
+            // the blocks each frame renders: those its windows touch that the frame
+            // before didn't (see make.rs), counted together for each patch
+            let pp = self.patch_plan(&ladder);
+            let mut out: Vec<(usize, i32, f64, Axes)> = Vec::new();
+            let mut live: HashSet<BlockKey> = HashSet::new();
+            for k in 0..self.count() {
+                let g = self.geom(k);
+                let mut now = HashSet::new();
+                for &(id, _) in &pp.uses[k] {
+                    let p = pp.patches[id].clone();
+                    let (mut new_px, mut first) = (0, None);
+                    for key in p.block_keys(id, p.window(&g)) {
+                        if now.insert(key) && !live.contains(&key) {
+                            let b = p.blocks_window((key.1, key.1 + 1, key.2, key.2 + 1));
+                            new_px += (b.1 - b.0) * (b.3 - b.2);
+                            first.get_or_insert(b);
+                        }
+                    }
+                    if let Some(b) = first {
+                        if pan(k) {
+                            secs[k] += COLOUR_SECS * new_px as f64;
+                        }
+                        out.push((k, p.max, new_px as f64, Box::new(move || p.axes(b)) as Axes));
+                    }
+                }
+                live = now;
+            }
+            out
         } else {
             needs
                 .iter()
@@ -357,15 +393,36 @@ impl Colouring {
         !self.by_poly() || self.style.shade
     }
 
-    /// Whether the waypoints' levels have to be measured first.
-    pub fn needs_levels(&self) -> bool {
-        (self.steady && self.uses_residual()) || (self.by_poly() && self.lh == LhScale::Waypoints)
+    /// Whether the waypoints' levels have to be measured first: for a colour scale
+    /// measured at the waypoints, or for the fixed colours of a pan.
+    pub fn needs_levels(&self, path: &ZoomPath) -> bool {
+        (self.steady && self.uses_residual()) || (self.by_poly() && self.lh == LhScale::Waypoints) || (0..path.stops.len()).any(|i| path.pans(i))
     }
 
     /// The scale a render (with percentiles `st`) of frame `k` is coloured on, given the
     /// waypoints' levels (empty unless `needs_levels`).
     pub fn scale(&self, path: &ZoomPath, levels: &[WaypointLevels], k: usize, st: &Stats) -> Scale {
-        let own = st.scale(&self.style);
+        self.pan_scale(path, levels, k).unwrap_or_else(|| self.scale_from(path, levels, k, st.scale(&self.style)))
+    }
+
+    /// Along a run of pans, one scale for every frame (once the waypoints' levels are
+    /// known): the mean of the scales at its waypoints. Each sample of the plane then
+    /// keeps its colour as it moves across the screen, so a pan's frames can be made
+    /// from samples coloured once (see make.rs).
+    pub fn pan_scale(&self, path: &ZoomPath, levels: &[WaypointLevels], k: usize) -> Option<Scale> {
+        let (a, b) = path.pan_run(k)?;
+        if levels.len() != path.stops.len() || levels.iter().any(|l| l.is_empty()) {
+            return None;
+        }
+        let at = |i: usize| {
+            let own = Scale::mix(&levels[i].iter().map(|(l, w)| (l.scale(&self.style), *w)).collect::<Vec<_>>());
+            (self.scale_from(path, levels, path.stop_frame(i), own), 1.0)
+        };
+        Some(Scale::mix(&(a..=b).map(at).collect::<Vec<_>>()))
+    }
+
+    /// The scale for frame `k`, given the scale `own` its render would have on its own.
+    fn scale_from(&self, path: &ZoomPath, levels: &[WaypointLevels], k: usize, own: Scale) -> Scale {
         let held = (!levels.is_empty() && levels.iter().all(|l| !l.is_empty())).then(|| held_scale(path, &self.style, levels, k));
         let mut s = match &held {
             Some(h) if self.steady => Scale { length: own.length, height: own.height, ..*h },
@@ -382,7 +439,17 @@ impl Colouring {
     /// Frame `k`'s pixels, from its renders (see `Frames::finish`), coloured on the scales
     /// these settings give them, with the number line if there is one.
     pub fn frame(&self, f: &Frames, k: usize, renders: &[(Render, Stats, f64)], levels: &[WaypointLevels]) -> Vec<u8> {
-        let mut rgb = f.finish(k, renders, &self.style, &|st| self.scale(&f.path, levels, k, st));
+        let rgb = f.finish(k, renders, &self.style, &|st| self.scale(&f.path, levels, k, st));
+        self.with_number_line(f, k, rgb)
+    }
+
+    /// Frame `k`'s pixels from its renders already coloured and averaged down to the
+    /// frame (with their weights), as for a pan's frames (no transform).
+    pub fn frame_from(&self, f: &Frames, k: usize, images: Vec<(Vec<u8>, f64)>) -> Vec<u8> {
+        self.with_number_line(f, k, cross_fade(images))
+    }
+
+    fn with_number_line(&self, f: &Frames, k: usize, mut rgb: Vec<u8>) -> Vec<u8> {
         if self.number_line && self.style.by.transform().is_none() {
             numberline::draw(&mut rgb, f.width(), f.height, &f.region(k));
         }
@@ -427,6 +494,12 @@ pub fn auto_maxes(a: &AutoInputs, maxes: &[i32], p: &mut Predictor) -> (Vec<i32>
             continue;
         }
         if !a.auto[i] {
+            continue;
+        }
+        if i > 0 && !super::zooms(a.stops[i - 1], a.stops[i]) {
+            // a pan: one max coefficient all the way, so each frame needs one render
+            out[i] = out[i - 1];
+            notes[i] = "the same zoom as the waypoint before, so it keeps its max coefficient".into();
             continue;
         }
         let region = frame_region(a.stops[i], a.height, a.shape.ratio(), 1);
@@ -503,6 +576,29 @@ mod tests {
         assert!(maxes[2] >= 400, "auto never falls on a zoom in: {maxes:?}");
     }
 
+    /// Along a pan (the same zoom at both ends) auto keeps the max coefficient, so each
+    /// frame needs one render; a zoom after it chooses again.
+    #[test]
+    fn pans_keep_the_max() {
+        let a = View { cr: -0.2375, ci: 0.9064, hw: 2.6e-4 };
+        let stops = vec![a, View { cr: -0.2291, ..a }, View { cr: -0.2291, hw: 2.6e-5, ..a }];
+        let inputs = AutoInputs {
+            stops,
+            auto: vec![true; 3],
+            manual: vec![0; 3],
+            flower: vec![false; 2],
+            order: 3,
+            coefs: Coefs::ints(1),
+            target: 3.0,
+            height: 360,
+            shape: Shape::Wide,
+        };
+        let (maxes, notes) = auto_maxes(&inputs, &[1, 1, 1], &mut Predictor::new());
+        assert_eq!(maxes[1], maxes[0], "{maxes:?}");
+        assert!(notes[1].contains("keeps"), "{notes:?}");
+        assert!(maxes[2] > maxes[1], "{maxes:?}");
+    }
+
     /// The length/height scale: each frame's own, the waypoints' range, or set by hand;
     /// and steady brightness takes the residual levels from the waypoints.
     #[test]
@@ -519,9 +615,9 @@ mod tests {
         let own = a.scale(&by_len);
         let each = Colouring { style: by_len, steady: false, lh: LhScale::Each, number_line: false };
         assert_eq!(each.scale(&path, &levels, mid, &a), own);
-        assert!(!each.needs_levels());
+        assert!(!each.needs_levels(&path));
         let wp = Colouring { lh: LhScale::Waypoints, ..each };
-        assert!(wp.needs_levels());
+        assert!(wp.needs_levels(&path));
         let s = wp.scale(&path, &levels, mid, &a);
         assert_eq!(s.length, (own.length.0.min(b.scale(&by_len).length.0), own.length.1.max(b.scale(&by_len).length.1)));
         assert_eq!(s.ln_hi, own.ln_hi, "the brightness stays the frame's own");
@@ -529,7 +625,7 @@ mod tests {
         assert_eq!(fixed.scale(&path, &[], mid, &a).length, (2.0, 50.0));
         // steady brightness: the residual levels from the waypoints, at the ends exactly
         let steady = Colouring { style: Style::default(), steady: true, lh: LhScale::Each, number_line: false };
-        assert!(steady.needs_levels());
+        assert!(steady.needs_levels(&path));
         let last = path.frames() - 1;
         assert_eq!(steady.scale(&path, &levels, last, &a).ln_hi, b.scale(&Style::default()).ln_hi);
         // without levels (not measured yet), each frame's own

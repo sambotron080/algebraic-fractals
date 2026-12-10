@@ -177,7 +177,7 @@ fn video(args: &[String]) -> i32 {
         println!("carrying on from frame {}, with the settings it was started with", job.done + 1);
     }
     // each frame's share of the work, to scale the time so far into the time left
-    let est: Vec<f64> = f.frame_secs(1e-9, v.colouring.needs_levels()).into_iter().scan(0.0, |t, s| {
+    let est: Vec<f64> = f.frame_secs(1e-9, v.colouring.needs_levels(&f.path)).into_iter().scan(0.0, |t, s| {
         *t += s;
         Some(*t)
     }).collect();

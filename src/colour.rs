@@ -521,6 +521,14 @@ impl Stats {
         Stats::with(ln, sorted_ln, length, height, line, aspect)
     }
 
+    /// Only each pixel's own values, without the percentiles: enough to colour the
+    /// render on a scale worked out elsewhere (`colourise_with`), but not to work out
+    /// one (`scale` and `levels` need `new` or `binned`).
+    pub fn values(r: &Render) -> Stats {
+        let (ln, length, height, line, aspect) = per_pixel(r);
+        Stats::with(ln, Vec::new(), length, height, line, aspect)
+    }
+
     fn with(ln: Vec<f32>, sorted_ln: Vec<f32>, length: Vec<u32>, height: Vec<u32>, line: Vec<[f32; 3]>, aspect: f32) -> Stats {
         let range = |v: &[u32]| (v.iter().copied().min().unwrap_or(0), v.iter().copied().max().unwrap_or(0));
         Stats { length_range: range(&length), height_range: range(&height), ln, sorted_ln, length, height, line, aspect, transformed: Mutex::new(None) }

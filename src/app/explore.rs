@@ -1,12 +1,14 @@
 //! The explorer: the main window. A toolbar, a strip with the search settings that stay
 //! on screen, the image, and a status bar; everything else is in popups (popups.rs).
 
+use super::fly::{frame_rect, spacing, Flight, FlyKey, Want};
 use super::widgets::{ORANGE, YELLOW};
 use super::Shared;
 use algfrac::colour::{colourise, colourise_into, ColourBy, Stats, Style};
 use algfrac::common::*;
 use algfrac::engine::{render_axes, Coefs, Plan, Region, Render};
-use algfrac::lines::{find_lines, poly_text, stars_of, FoundLine};
+use algfrac::lines::{find_lines, stars_of, FoundLine};
+use algfrac::mirrors::mirror_lines;
 use algfrac::numberline;
 use algfrac::png::write_png_compressed;
 use eframe::egui::{self, pos2, vec2, Color32, ColorImage, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions};
@@ -122,15 +124,42 @@ const LINE_LIMIT: usize = 30;
 /// How far a new pan video along a line goes, in frame heights.
 const PAN_ALONG: f64 = 3.0;
 
-/// The lines of stars in a render (see algfrac::lines), strongest first.
-pub fn lines_in(r: &Render) -> Vec<FoundLine> {
+/// The mirrors drawn (⭕ Mirrors): the simplest MIRROR_LIMIT crossing the view, of height
+/// up to MIRROR_HEIGHT.
+const MIRROR_HEIGHT: i64 = 60;
+const MIRROR_LIMIT: usize = 12;
+
+/// The widest view flying (moving with the keyboard, see fly.rs) can zoom out to (a
+/// half-width).
+const FLY_MAX_HW: f64 = 50.0;
+
+/// The view after flying for `dt` seconds with keys held: `x` and `y` -1, 0 or 1 for
+/// left/right and down/up, `z` 1 to zoom in or -1 to zoom out, at `pan` frame heights a
+/// second (the same speed on a diagonal) and a zoom of e^`zoom` a second.
+pub fn fly_move(v: View, (x, y, z): (f64, f64, f64), dt: f64, (pan, zoom): (f64, f64)) -> View {
+    let step = pan * dt * 2.0 * v.hw / x.hypot(y).max(1.0);
+    let hw = (v.hw * (-z * zoom * dt).exp()).clamp(1e-300, FLY_MAX_HW);
+    View { cr: v.cr + x * step, ci: v.ci + y * step, hw }
+}
+
+/// A render's view (x0, x1, y0, y1) and pixel size, if it's at least 2×2.
+fn view_of(r: &Render) -> Option<((f64, f64, f64, f64), f64)> {
     let (w, h) = (r.width, r.height);
     if w < 2 || h < 2 {
-        return Vec::new();
+        return None;
     }
     let px = (r.re_axis[w - 1] - r.re_axis[0]) / (w - 1) as f64;
-    let view = (r.re_axis[0], r.re_axis[w - 1], r.im_axis[h - 1], r.im_axis[0]);
-    find_lines(&stars_of(r), view, px, 0.75, 3.0, 12, LINE_LIMIT)
+    Some(((r.re_axis[0], r.re_axis[w - 1], r.im_axis[h - 1], r.im_axis[0]), px))
+}
+
+/// The lines of stars in a render (see algfrac::lines), strongest first.
+pub fn lines_in(r: &Render) -> Vec<FoundLine> {
+    view_of(r).map_or_else(Vec::new, |(view, px)| find_lines(&stars_of(r), view, px, 0.75, 3.0, 12, LINE_LIMIT))
+}
+
+/// The simplest mirrors through a render's view (see algfrac::mirrors), simplest first.
+pub fn mirrors_in(r: &Render) -> Vec<FoundLine> {
+    view_of(r).map_or_else(Vec::new, |(view, px)| mirror_lines(view, px, MIRROR_HEIGHT, MIRROR_LIMIT))
 }
 
 /// The simplest quadratic number within `r` of (x, y), the centre of the largest flower
@@ -163,9 +192,26 @@ struct Job {
     height: usize,
     started: Instant,
     /// the render, with a saved render's settings
-    rx: mpsc::Receiver<Result<(Render, Option<SavedInfo>), String>>,
+    rx: mpsc::Receiver<Result<Done, String>>,
     /// the saved location being opened (its name)
     opening: Option<String>,
+}
+
+/// A finished job: the render, its statistics, a saved render's settings, and for a new
+/// render, its picture coloured with the style and number line setting it started with.
+type Done = (Render, Stats, Option<SavedInfo>, Option<(Style, bool, ColorImage)>);
+
+/// A render's picture in `style`, with the number line if `number_line` (and the style
+/// isn't a transform).
+fn coloured_image(r: &Render, stats: &Stats, view: View, style: &Style, number_line: bool) -> ColorImage {
+    // straight into egui's pixel format, so there's no extra conversion pass
+    let mut pixels = vec![Color32::BLACK; r.width * r.height];
+    colourise_into(r, stats, style, &stats.scale(style), &mut pixels, |[r, g, b]| Color32::from_rgb(r, g, b));
+    let (w, h) = (r.width, r.height);
+    if number_line && style.by.transform().is_none() {
+        numberline::draw_pixels(&mut pixels, w, h, &image_region(view, w, h), |c| [c.r(), c.g(), c.b()], |[r, g, b]| Color32::from_rgb(r, g, b));
+    }
+    ColorImage { size: [w, h], pixels }
 }
 
 /// What a saved render was searched for, and the settings saved with it.
@@ -216,6 +262,8 @@ pub enum Action {
     GoSaved(View, String, String),
     SaveLocation,
     Toggle(Popup),
+    /// start or stop flying with the keyboard
+    Fly,
 }
 
 /// What the explorer asks of the video window.
@@ -279,9 +327,11 @@ pub struct Explorer {
     pub loc: super::popups::LocationsUi,
 
     texture: Option<TextureHandle>,
-    /// what the texture shows: (render, style, number line)
-    drawn: Option<(usize, Style, bool)>,
+    /// what the texture shows: (render, style, number line, flying)
+    drawn: Option<(usize, Style, bool, bool)>,
     pub ramp: Option<(Style, TextureHandle)>,
+    /// the shown render's picture and what it shows: (render, style, number line)
+    coloured: Option<((usize, Style, bool), ColorImage)>,
     hover: String,
     pub status: String,
     /// when the mouse wheel last changed the zoom factor
@@ -301,16 +351,26 @@ pub struct Explorer {
     keeping: Vec<mpsc::Receiver<Result<(), String>>>,
     /// clicks move the zoom box onto the nearest flower
     pub snap: bool,
-    /// draw the predicted lines of stars (see algfrac::lines)
+    /// draw the lines of stars found in the picture (see algfrac::lines)
     pub lines: bool,
+    /// draw the simple circles and lines stars gather along (see algfrac::mirrors)
+    pub mirrors: bool,
     /// the lines of stars found in the shown render (which one: its id)
     line_cache: Option<(u64, Arc<Vec<FoundLine>>)>,
+    /// the mirrors through the shown render (which one: its id)
+    mirror_cache: Option<(u64, Arc<Vec<FoundLine>>)>,
     /// finding them, in the background
     line_job: Option<(u64, mpsc::Receiver<Vec<FoundLine>>)>,
     /// a video asked for from the image's menu (a pan along a line)
     pending_video: Option<ToVideo>,
     /// draw the number line along the real axis (in saved images too)
     pub number_line: bool,
+    /// flying with the keyboard: the view on screen and the tiles rendered around it
+    pub fly: Option<Flight>,
+    /// flying speed, as a percentage of the fastest the renders keep up with
+    pub fly_speed: f64,
+    /// how long the last render took (flying's first guess at how fast renders are)
+    render_secs: f64,
 }
 
 impl Explorer {
@@ -355,6 +415,7 @@ impl Explorer {
             texture: None,
             drawn: None,
             ramp: None,
+            coloured: None,
             hover: String::new(),
             status: String::new(),
             zoom_note: None,
@@ -367,10 +428,15 @@ impl Explorer {
             keeping: Vec::new(),
             snap: s.flag("explore.snap").unwrap_or(false),
             lines: s.flag("explore.lines").unwrap_or(false),
+            mirrors: s.flag("explore.mirrors").unwrap_or(false),
             line_cache: None,
+            mirror_cache: None,
             line_job: None,
             pending_video: None,
             number_line: s.flag("explore.number_line").unwrap_or(false),
+            fly: None,
+            fly_speed: s.get::<f64>("explore.fly_speed").unwrap_or(50.0).clamp(5.0, 100.0),
+            render_secs: 0.5,
         }
     }
 
@@ -397,7 +463,9 @@ impl Explorer {
         s.set("explore.shape", self.shape.key());
         s.set_flag("explore.snap", self.snap);
         s.set_flag("explore.lines", self.lines);
+        s.set_flag("explore.mirrors", self.mirrors);
         s.set_flag("explore.number_line", self.number_line);
+        s.set("explore.fly_speed", self.fly_speed);
         s.set_flag("explore.auto_order", self.auto_order);
         s.set_flag("explore.auto_max", self.auto_max);
         s.set("explore.target", self.target_density);
@@ -409,8 +477,141 @@ impl Explorer {
         s.set("explore.popups", open.join(","));
     }
 
+    /// The lines drawn over render `id`: those found in it (📐 Lines), and the mirrors
+    /// (⭕ Mirrors); empty when off or not worked out yet.
+    fn shown_lines(&self, id: u64) -> [Arc<Vec<FoundLine>>; 2] {
+        let pick = |on: bool, c: &Option<(u64, Arc<Vec<FoundLine>>)>| c.as_ref().filter(|c| on && c.0 == id).map(|c| c.1.clone()).unwrap_or_default();
+        [pick(self.lines, &self.line_cache), pick(self.mirrors, &self.mirror_cache)]
+    }
+
+    /// The view on screen: while flying, where the flight has got to.
     pub fn current_view(&self) -> View {
-        self.shown.as_ref().map_or(self.requested, |s| s.view)
+        self.fly.as_ref().map_or_else(|| self.shown.as_ref().map_or(self.requested, |s| s.view), |f| f.view)
+    }
+
+    /// What flying's tiles depend on: the frame's size and the settings, leaving out
+    /// whatever auto chooses.
+    fn fly_key(&self) -> FlyKey {
+        let s = self.search;
+        FlyKey {
+            size: self.wanted_size().unwrap_or((s.width, s.height)),
+            style: self.style,
+            auto_order: self.auto_order,
+            auto_max: self.auto_max,
+            target: self.target_density,
+            order: if self.auto_order { 0 } else { s.order },
+            coefs: if self.auto_max { Coefs { max: 0, ..s.coefs } } else { s.coefs },
+        }
+    }
+
+    /// One step of flying: moves the view while keys are held (never onto ground that
+    /// isn't rendered yet), keeps the tiles around it rendering, and once it stops, makes
+    /// a sharp render of where it stopped, which fades in over the tiles.
+    fn fly_step(&mut self, ctx: &egui::Context, shared: &mut Shared) {
+        if self.fly.is_none() {
+            return;
+        }
+        let (mut x, mut y, mut z, mut dt) = (0.0, 0.0, 0.0, 0.0);
+        if !ctx.wants_keyboard_input() {
+            // the keys are for flying, not for moving between buttons
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            ctx.input(|i| {
+                if i.modifiers.command || i.modifiers.alt {
+                    return;
+                }
+                let down = |keys: [egui::Key; 2]| keys.iter().any(|&k| i.key_down(k));
+                use egui::Key::*;
+                x = down([D, ArrowRight]) as i32 as f64 - down([A, ArrowLeft]) as i32 as f64;
+                y = down([W, ArrowUp]) as i32 as f64 - down([S, ArrowDown]) as i32 as f64;
+                z = i.key_down(E) as i32 as f64 - i.key_down(Q) as i32 as f64;
+                dt = (i.stable_dt as f64).clamp(0.0, 0.1);
+            });
+        }
+        let moving = (x, y, z) != (0.0, 0.0, 0.0);
+        if moving && !self.fly.as_ref().is_some_and(|f| f.moved) {
+            // Back returns to where the flight started
+            self.push_history();
+            self.target = None;
+        }
+        let key = self.fly_key();
+        let (style, speed, job_running) = (self.style, self.fly_speed, self.job.is_some());
+        let (auto, auto_order, target) = (self.auto_order || self.auto_max, self.auto_order, self.target_density);
+        let base = Search { width: key.size.0, height: key.size.1, ..self.search };
+        // the last render: where it is, its pixel size, its colour scale, its view and what it
+        // was searched for
+        let shown = self.shown.as_ref().map(|s| (frame_rect(s.view, (s.render.width, s.render.height)), spacing(s.view, s.render.height), s.stats.scale(&style), s.view, s.search));
+        let threads = shared.threads.saturating_sub(1).max(1);
+        let Some(f) = self.fly.as_mut() else { return };
+        f.set_key(key);
+        if f.poll(ctx) {
+            ctx.request_repaint();
+        }
+        if moving {
+            f.moved = true;
+            f.rebased = false;
+            f.head(x, y);
+            let next = fly_move(f.view, (x, y, z), dt, f.rates(speed, (x, y)));
+            f.view = f.guard(next, shown.map(|s| s.0), shown.map_or(f64::INFINITY, |s| s.1));
+            f.still_since = None;
+            ctx.request_repaint();
+        } else if f.still_since.is_none() {
+            f.still_since = Some(Instant::now());
+        }
+        let want = |view: View| if auto { Want::Auto { base, view, target, auto_order } } else { Want::Exactly(base) };
+        // the sharp render, once the flight has stopped for a moment
+        let v = f.view;
+        let still = f.still_since.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let behind = shown.is_none_or(|s| s.3 != v) || f.final_key != Some(key);
+        let start = still >= 0.15 && behind && !(job_running && self.requested == v);
+        if start {
+            f.final_key = Some(key);
+        } else if behind && still < 0.15 {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+        // the sharp render fades in over the tiles once it's there, and out when moving
+        let on = !moving && !behind && !job_running;
+        if let (true, false, Some(s)) = (on, f.rebased, shown) {
+            f.rebase(ctx, s.4, style, s.2, threads);
+            f.rebased = true;
+        }
+        f.update_levels(ctx, want, style, shown.map(|s| (s.2, s.4)), threads);
+        f.prune();
+        if !job_running {
+            // (not while the sharp render is going: it has the processor to itself)
+            f.request(shown.map(|s| (s.0, s.1)));
+        }
+        let step = (ctx.input(|i| i.stable_dt).clamp(0.0, 0.1) / super::fly::FADE_SECS).max(0.02);
+        let to = if on { 1.0 } else { 0.0 };
+        if f.top_alpha != to {
+            f.top_alpha = if on { (f.top_alpha + step).min(1.0) } else { (f.top_alpha - 2.0 * step).max(0.0) };
+            ctx.request_repaint();
+        }
+        if f.fading() {
+            ctx.request_repaint();
+        }
+        if start {
+            self.start(ctx, shared, v);
+        }
+    }
+
+    /// Starts or stops flying. Stopping renders the view flown to, if it isn't yet.
+    fn toggle_fly(&mut self, ctx: &egui::Context, shared: &mut Shared) {
+        match self.fly.take() {
+            None => {
+                if self.shown.is_some() {
+                    self.fly = Some(Flight::new(self.current_view(), self.fly_key(), self.render_secs));
+                }
+            }
+            Some(f) => {
+                let v = f.view;
+                let stale = self.shown.as_ref().is_none_or(|s| s.view != v) || f.final_key != Some(self.fly_key());
+                if stale && (self.job.is_none() || self.requested != v) {
+                    self.start(ctx, shared, v);
+                }
+            }
+        }
     }
 
     pub fn is_open(&self, p: Popup) -> bool {
@@ -467,6 +668,8 @@ impl Explorer {
     /// Starts rendering `view` with the current search settings (cancelling any running
     /// render).
     pub fn start(&mut self, ctx: &egui::Context, shared: &mut Shared, view: View) {
+        // (the time a render takes includes choosing auto's settings)
+        let started = Instant::now();
         if let Some(job) = self.job.take() {
             job.cancel.store(true, Ordering::Relaxed);
         }
@@ -483,23 +686,28 @@ impl Explorer {
         let rows = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel();
         let (c2, r2, ctx2, threads) = (cancel.clone(), rows.clone(), ctx.clone(), shared.threads);
+        let (style, number_line) = (self.style, self.number_line);
         let height = im.len();
         std::thread::spawn(move || {
             let res = match Plan::new(search.order, &search.coefs, false) {
                 Err(e) => Err(e),
                 Ok(plan) => match render_axes(&plan, re, im, threads, &c2, &r2) {
-                    Some(r) => Ok((r, None)),
+                    Some(r) => {
+                        // (worked out here, so the window doesn't pause when it arrives)
+                        let stats = Stats::new(&r);
+                        let img = coloured_image(&r, &stats, view, &style, number_line);
+                        Ok((r, stats, None, Some((style, number_line, img))))
+                    }
                     None => return, // cancelled
                 },
             };
             let _ = tx.send(res);
             super::repaint_now(&ctx2);
         });
-        self.job = Some(Job { search, view, cancel, rows, height, started: Instant::now(), rx, opening: None });
+        self.job = Some(Job { search, view, cancel, rows, height, started, rx, opening: None });
     }
 
-    fn show(&mut self, render: Arc<Render>, view: View, search: Search, saved: bool) {
-        let stats = Stats::new(&render);
+    fn show(&mut self, render: Arc<Render>, stats: Stats, view: View, search: Search, saved: bool) {
         static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = SHOWN.fetch_add(1, Ordering::Relaxed);
         self.shown = Some(Shown { render, stats, view, search, saved, id });
@@ -520,7 +728,15 @@ impl Explorer {
     pub fn navigate(&mut self, ctx: &egui::Context, shared: &mut Shared, view: View) {
         self.push_history();
         self.target = None;
+        self.jump_fly(view);
         self.start(ctx, shared, view);
+    }
+
+    /// While flying, moves the flight to `view` (for Back, Home, a location and so on).
+    fn jump_fly(&mut self, view: View) {
+        if let Some(f) = &mut self.fly {
+            f.jump(view);
+        }
     }
 
     /// Goes to saved location `name`, at `view`, by reading its saved render `id` (in the
@@ -533,11 +749,17 @@ impl Explorer {
         self.push_history();
         self.target = None;
         self.requested = view;
+        self.jump_fly(view);
         self.changed = None;
         let (tx, rx) = mpsc::channel();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let res = algfrac::saved::read(&id).map(|(settings, header, r)| (r, Some(SavedInfo { header, settings }))).map_err(|e| e.to_string());
+            let res = algfrac::saved::read(&id)
+                .map(|(settings, header, r)| {
+                    let stats = Stats::new(&r);
+                    (r, stats, Some(SavedInfo { header, settings }), None)
+                })
+                .map_err(|e| e.to_string());
             let _ = tx.send(res);
             super::repaint_now(&ctx2);
         });
@@ -606,17 +828,20 @@ impl Explorer {
         });
         let Some(job) = &self.job else { return };
         match job.rx.try_recv() {
-            Ok(Ok((render, None))) => {
+            Ok(Ok((render, stats, None, coloured))) => {
                 let job = self.job.take().unwrap();
                 let render = Arc::new(render);
-                self.status = format!("Rendered {}x{} in {:.2}s", render.width, render.height, job.started.elapsed().as_secs_f64());
-                self.show(render, job.view, job.search, false);
+                let secs = job.started.elapsed().as_secs_f64();
+                self.render_secs = secs;
+                self.status = format!("Rendered {}x{} in {secs:.2}s", render.width, render.height);
+                self.show(render, stats, job.view, job.search, false);
+                self.coloured = coloured.map(|(s, n, img)| ((self.shown_gen, s, n), img));
             }
-            Ok(Ok((render, Some(info)))) => {
+            Ok(Ok((render, stats, Some(info), _))) => {
                 let job = self.job.take().unwrap();
                 let search = self.restore(&info, &render, job.view);
                 self.status = format!("Opened '{}' as it was saved ({}x{}, order {}, max {})", job.opening.unwrap_or_default(), render.width, render.height, search.order, search.coefs.max);
-                self.show(Arc::new(render), job.view, search, true);
+                self.show(Arc::new(render), stats, job.view, search, true);
             }
             Ok(Err(e)) if job.opening.is_some() => {
                 // render it instead
@@ -634,26 +859,32 @@ impl Explorer {
         }
     }
 
-    /// Re-colours the texture if the render or the style changed.
+    /// Re-colours the texture if the render or the style changed. While flying it's
+    /// smoothed when drawn, so it glides rather than jumping a pixel at a time.
     fn refresh_texture(&mut self, ctx: &egui::Context) {
         let Some(sh) = &self.shown else { return };
-        if self.drawn == Some((self.shown_gen, self.style, self.number_line)) {
+        let flying = self.fly.is_some();
+        let key = (self.shown_gen, self.style, self.number_line, flying);
+        if self.drawn == Some(key) {
             return;
         }
-        // straight into egui's pixel format, so there's no extra conversion pass
-        let mut pixels = vec![Color32::BLACK; sh.render.width * sh.render.height];
-        let scale = sh.stats.scale(&self.style);
-        colourise_into(&sh.render, &sh.stats, &self.style, &scale, &mut pixels, |[r, g, b]| Color32::from_rgb(r, g, b));
-        let (w, h) = (sh.render.width, sh.render.height);
-        if self.number_line && self.style.by.transform().is_none() {
-            numberline::draw_pixels(&mut pixels, w, h, &image_region(sh.view, w, h), |c| [c.r(), c.g(), c.b()], |[r, g, b]| Color32::from_rgb(r, g, b));
-        }
-        let img = ColorImage { size: [w, h], pixels };
+        let filter = if flying { TextureOptions::LINEAR } else { TextureOptions::NEAREST };
+        // coloured with the render, or for the texture before (only its smoothing changed),
+        // if nothing else has changed since; so the window doesn't pause
+        let want = (key.0, key.1, key.2);
+        let img = match &self.coloured {
+            Some((k, img)) if *k == want => img.clone(),
+            _ => {
+                let img = coloured_image(&sh.render, &sh.stats, sh.view, &self.style, self.number_line);
+                self.coloured = Some((want, img.clone()));
+                img
+            }
+        };
         match &mut self.texture {
-            Some(t) => t.set(img, TextureOptions::NEAREST),
-            None => self.texture = Some(ctx.load_texture("fractal", img, TextureOptions::NEAREST)),
+            Some(t) => t.set(img, filter),
+            None => self.texture = Some(ctx.load_texture("fractal", img, filter)),
         }
-        self.drawn = Some((self.shown_gen, self.style, self.number_line));
+        self.drawn = Some(key);
     }
 
     /// The image's file name: every setting that decides it.
@@ -777,13 +1008,15 @@ impl Explorer {
         // order / coefficient changes re-render the current region (after a short pause,
         // so dragging a value doesn't start a render for every intermediate step);
         // with an auto setting on, so do changes to the target density or resolution
-        // (not while a saved render is being opened: it brings its own settings)
+        // (not while a saved render is being opened: it brings its own settings; nor while
+        // flying, which renders again itself when the settings change)
         let v = self.requested;
-        if !opening {
+        let hold = opening || self.fly.is_some();
+        if !hold {
             self.apply_auto(shared, v);
         }
         let key = self.search.key();
-        if key != self.applied && !opening {
+        if key != self.applied && !hold {
             match self.changed {
                 Some((k, t)) if k == key => {
                     if t.elapsed() >= Duration::from_millis(400) {
@@ -799,11 +1032,14 @@ impl Explorer {
             }
         }
 
+        self.fly_step(ctx, shared);
         let mut action = None;
         let mut to_video = None;
         if !ctx.wants_keyboard_input() {
             ctx.input(|i| {
-                if i.key_pressed(egui::Key::Enter) {
+                if i.key_pressed(egui::Key::F) && !i.modifiers.command && !i.modifiers.alt {
+                    action = Some(Action::Fly);
+                } else if i.key_pressed(egui::Key::Enter) {
                     action = Some(Action::Run);
                 } else if i.key_pressed(egui::Key::Backspace) {
                     action = Some(Action::Back);
@@ -816,8 +1052,8 @@ impl Explorer {
                 }
             });
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.open.pop();
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.open.pop().is_none() && self.fly.is_some() {
+            action = Some(Action::Fly);
         }
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
@@ -835,7 +1071,17 @@ impl Explorer {
                 let help = "Click: next centre    Double-click: zoom in there    Wheel: zoom factor    Right-click: more    \
                             Enter: Run    Backspace: Back";
                 let zooming = self.zoom_note.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-                if zooming {
+                if let Some(f) = &self.fly {
+                    let (up, zoom) = f.rates(self.fly_speed, (0.0, 1.0));
+                    let (side, _) = f.rates(self.fly_speed, (1.0, 0.0));
+                    match &f.error {
+                        Some(e) => ui.colored_label(ORANGE, format!("Flying: can't render these settings ({e})")),
+                        None => ui.label(format!(
+                            "Flying: W A S D or arrows move, E zooms in, Q out, Esc stops    up and down {up:.2}, sideways {side:.2} frame heights a second, zoom x{:.2} a second",
+                            zoom.exp()
+                        )),
+                    };
+                } else if zooming {
                     ui.label(format!("zoom x {:.1}", self.zoom));
                     ctx.request_repaint_after(Duration::from_millis(500));
                 } else if self.hover.is_empty() {
@@ -872,6 +1118,7 @@ impl Explorer {
             Some(Action::Back) => {
                 if let Some(prev) = self.history.pop() {
                     self.target = None;
+                    self.jump_fly(prev);
                     self.start(ctx, shared, prev);
                 }
             }
@@ -888,6 +1135,8 @@ impl Explorer {
                 self.applied = self.search.key();
                 if let Some(sh) = &self.shown {
                     self.requested = sh.view;
+                    let v = sh.view;
+                    self.jump_fly(v);
                 }
             }
             Some(Action::SaveImage) => self.save_image(shared, None),
@@ -913,6 +1162,7 @@ impl Explorer {
                 self.open.retain(|&p| p != Popup::SaveLocation);
             }
             Some(Action::Toggle(p)) => self.toggle(p),
+            Some(Action::Fly) => self.toggle_fly(ctx, shared),
             None => {}
         }
         if shared.reset {
@@ -965,16 +1215,29 @@ impl Explorer {
             if ui
                 .add(egui::Button::new("📐 Lines").selected(self.lines))
                 .on_hover_text(
-                    "Find the lines of stars in the picture and draw them: strings of beads, where the stars come\n\
-                     from polynomials in a sequence p, p + q, p + 2q, ... Around a flower they curve out of it like the\n\
-                     field lines of a magnet; at higher orders the unit circle is one. Only lines with several times\n\
-                     as many stars on them as chance would give are drawn, brighter the stronger they are.\n\
-                     Right-click on the image to centre the view on one; a video's pan can then follow it\n\
-                     (follow line, in the video window).",
+                    "Find the lines of stars in the picture and draw them: each is a family of polynomials\n\
+                     a·p + b·q, whose roots all lie on one curve. Around a flower they curve out of it like the\n\
+                     field lines of a magnet. Only lines with several times as many stars on them as chance\n\
+                     would give are drawn, brighter the stronger they are. Right-click on one to centre the\n\
+                     view on it or make a video panning along it.",
                 )
                 .clicked()
             {
                 self.lines = !self.lines;
+            }
+            if ui
+                .add(egui::Button::new("⭕ Mirrors").selected(self.mirrors))
+                .on_hover_text(
+                    "Draw the simple circles and lines that stars gather along, with their equations: the unit\n\
+                     circle |z| = 1, the real axis, and circles centred on the real axis and upright lines with\n\
+                     whole-number equations, such as |z − 1| = 1 or Re z = 1/2. They fan out from the quadratic\n\
+                     numbers they pass through. The simplest are the strongest, and they stand out more at higher\n\
+                     orders and deeper zooms. Worked out from the view, not the stars, so drawn whether or not\n\
+                     the stars on them show yet. Right-click on one to centre on it or pan a video along it.",
+                )
+                .clicked()
+            {
+                self.mirrors = !self.mirrors;
             }
             if ui
                 .add(egui::Button::new("📏 Number line").selected(self.number_line))
@@ -986,6 +1249,26 @@ impl Explorer {
                 .clicked()
             {
                 self.number_line = !self.number_line;
+            }
+            ui.separator();
+            if ui
+                .add_enabled(has_image, egui::Button::new("🕹 Fly").selected(self.fly.is_some()))
+                .on_hover_text(
+                    "Move around with the keyboard (F, or Esc to stop): W A S D or the arrow keys move,\n\
+                     E zooms in and Q zooms out. The picture around the view is rendered ahead, in tiles,\n\
+                     so there's always picture to move into. When you stop, a sharp render of the view\n\
+                     fades in. Back returns to where you started.",
+                )
+                .clicked()
+            {
+                *action = Some(Action::Fly);
+            }
+            if self.fly.is_some() {
+                ui.add(egui::Slider::new(&mut self.fly_speed, 5.0..=100.0).suffix("%").integer().text("speed")).on_hover_text(
+                    "How fast to fly. 100% is the fastest the rendering keeps up with, measured as you go,\n\
+                     so it's slower for big images, high max coefficients and deep zooms. If rendering\n\
+                     falls behind, the view waits at the edge of what's rendered until more is.",
+                );
             }
             ui.separator();
             if popup(ui, self.is_open(Popup::View), "View...", "The view's exact centre and half-width, and the zoom factor") {
@@ -1239,26 +1522,50 @@ impl Explorer {
     }
 
     fn image_of(&mut self, ui: &mut egui::Ui, sh: &Shown, tex: egui::TextureId, full: Rect, action: &mut Option<Action>) {
-        let (w, h) = (sh.render.width as f32, sh.render.height as f32);
+        // while flying: the flight's frame, wherever the last render is
+        let flying = self.fly.as_ref().map(|f| (f.view, f.size, f.top_alpha));
+        let (wp, hp) = flying.map_or((sh.render.width, sh.render.height), |f| f.1);
+        let (w, h) = (wp as f32, hp as f32);
         let scale = (full.width() / w).min(full.height() / h);
         let rect = Rect::from_center_size(full.center(), vec2(w * scale, h * scale));
         let resp = ui.allocate_rect(rect, Sense::click());
         let painter = ui.painter_at(full);
-        painter.image(tex, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 
-        let v = sh.view;
+        // the view on screen: while flying, where the flight is
+        let v = flying.map_or(sh.view, |f| f.0);
         // half the width and half the height of the view
-        let (hx, hy) = (v.hw * sh.render.width as f64 / sh.render.height as f64, v.hw);
+        let (hx, hy) = (v.hw * wp as f64 / hp as f64, v.hw);
         let to_complex = move |p: Pos2| -> (f64, f64) {
             let u = ((p.x - rect.min.x) / rect.width()) as f64;
             let t = ((p.y - rect.min.y) / rect.height()) as f64;
             (v.cr - hx + 2.0 * hx * u, v.ci + hy - 2.0 * hy * t)
         };
-        let to_screen = |re: f64, im: f64| -> Pos2 {
+        let to_screen = move |re: f64, im: f64| -> Pos2 {
             pos2(
                 rect.min.x + ((re - (v.cr - hx)) / (2.0 * hx)) as f32 * rect.width(),
                 rect.min.y + (((v.ci + hy) - im) / (2.0 * hy)) as f32 * rect.height(),
             )
+        };
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let tex_rect = match (&self.fly, flying) {
+            (Some(f), Some((_, _, top))) => {
+                // the last render where it lies, the tiles over it, and once the flight has
+                // stopped, a sharp render of the view fading in over them
+                let (x0, x1, y0, y1) = frame_rect(sh.view, (sh.render.width, sh.render.height));
+                let tex_rect = Rect::from_two_pos(to_screen(x0, y1), to_screen(x1, y0));
+                let clip = painter.with_clip_rect(rect.intersect(full));
+                clip.rect_filled(rect, 0.0, Color32::BLACK);
+                clip.image(tex, tex_rect, uv, Color32::WHITE);
+                f.draw(&clip, to_screen);
+                if top > 0.0 {
+                    clip.image(tex, tex_rect, uv, Color32::WHITE.gamma_multiply(top));
+                }
+                tex_rect
+            }
+            _ => {
+                painter.with_clip_rect(rect.intersect(full)).image(tex, rect, uv, Color32::WHITE);
+                rect
+            }
         };
 
         // mouse: a click chooses the next zoom's centre (on the nearest flower, when snapping)
@@ -1317,24 +1624,29 @@ impl Explorer {
             }
             if ui
                 .button("📐 Centre on the line here")
-                .on_hover_text("Move the centre onto the nearest line of stars within the zoom box (with 📐 Lines on)")
+                .on_hover_text("Move the centre onto the nearest line within the zoom box (with 📐 Lines or ⭕ Mirrors on)")
                 .clicked()
             {
                 let r = v.hw / zoom;
-                let lines = self.line_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+                let [found, mirrors] = self.shown_lines(sh.id);
+                let lines: Vec<&FoundLine> = found.iter().chain(mirrors.iter()).collect();
                 let best = lines.iter().enumerate().map(|(k, l)| (k, l.nearest((re, im)))).filter(|(_, n)| n.1 <= r).min_by(|a, b| a.1 .1.total_cmp(&b.1 .1));
                 match best {
                     Some((k, ((cr, ci), _))) => {
                         menu_action = Some(Action::Go(View { cr, ci, hw: v.hw }));
-                        self.status = format!("Centred on a line of stars ({} on it here, step {})", lines[k].stars, poly_text(&lines[k].pencil.q));
+                        self.status = match &lines[k].label {
+                            Some(eq) => format!("Centred on the line {eq}"),
+                            None => format!("Centred on a line of stars ({} on it here: the roots of {})", lines[k].stars, lines[k].pencil.text()),
+                        };
                     }
-                    None if !self.lines => self.status = "Turn on 📐 Lines first, to find the lines of stars in the picture".into(),
-                    None => self.status = "No line of stars found within the zoom box there".into(),
+                    None if !self.lines && !self.mirrors => self.status = "Turn on 📐 Lines or ⭕ Mirrors first".into(),
+                    None => self.status = "No line within the zoom box there".into(),
                 }
                 ui.close_menu();
             }
             // a pan video along the line here, either way (the arrows show which way it heads)
-            let lines = self.line_cache.as_ref().filter(|c| c.0 == sh.id && self.lines).map(|c| c.1.clone()).unwrap_or_default();
+            let [found, mirrors] = self.shown_lines(sh.id);
+            let lines: Vec<&FoundLine> = found.iter().chain(mirrors.iter()).collect();
             let near = lines
                 .iter()
                 .enumerate()
@@ -1378,11 +1690,13 @@ impl Explorer {
             *action = menu_action;
         }
         self.hover.clear();
-        if let Some(p) = resp.hover_pos() {
+        // (while flying, only once the sharp render is all there)
+        let settled = flying.is_none_or(|f| f.2 >= 1.0);
+        if let Some(p) = resp.hover_pos().filter(|p| settled && tex_rect.contains(*p)) {
             let (re, im) = to_complex(p);
             let r = &sh.render;
-            let col = (((p.x - rect.min.x) / rect.width()) * (r.width - 1) as f32).round().clamp(0.0, (r.width - 1) as f32) as usize;
-            let row = (((p.y - rect.min.y) / rect.height()) * (r.height - 1) as f32).round().clamp(0.0, (r.height - 1) as f32) as usize;
+            let col = (((p.x - tex_rect.min.x) / tex_rect.width()) * (r.width - 1) as f32).round().clamp(0.0, (r.width - 1) as f32) as usize;
+            let row = (((p.y - tex_rect.min.y) / tex_rect.height()) * (r.height - 1) as f32).round().clamp(0.0, (r.height - 1) as f32) as usize;
             let i = row * r.width + col;
             self.hover = format!(
                 "X = {}    residual {:.3e}    p(x) = {}    length {}  height {}",
@@ -1394,9 +1708,41 @@ impl Explorer {
             );
             // the line under the cursor, if the lines are shown
             let near = 4.0 * 2.0 * hy / rect.height() as f64;
-            if let Some((_, lines)) = self.line_cache.as_ref().filter(|_| self.lines) {
-                if let Some(l) = lines.iter().find(|l| l.nearest((re, im)).1 < near) {
-                    self.hover += &format!("    on a line of {} stars (step {})", l.stars, poly_text(&l.pencil.q));
+            let [found, mirrors] = self.shown_lines(sh.id);
+            if let Some(l) = found.iter().chain(mirrors.iter()).find(|l| l.nearest((re, im)).1 < near) {
+                self.hover += &match &l.label {
+                    Some(eq) => format!("    on the line {eq}"),
+                    None => format!("    on a line of {} stars", l.stars),
+                };
+            }
+        }
+
+        // the simple circles and lines through the view (quick: worked out here)
+        if self.mirrors && self.mirror_cache.as_ref().is_none_or(|c| c.0 != sh.id) {
+            self.mirror_cache = Some((sh.id, Arc::new(mirrors_in(&sh.render))));
+        }
+        if self.mirrors {
+            let painter = painter.with_clip_rect(rect.intersect(full));
+            let inner = rect.shrink(40.0);
+            for l in self.shown_lines(sh.id)[1].iter() {
+                let alpha = (255.0 / (1.0 + 0.15 * l.height as f32)).max(70.0) as u8;
+                let colour = Color32::from_rgba_unmultiplied(255, 205, 120, alpha);
+                let mut label_at: Option<Pos2> = None;
+                for &(a, b) in &l.parts {
+                    let pts: Vec<Pos2> = l.drawn[a..=b].iter().map(|&(x, y)| to_screen(x, y)).collect();
+                    // the label near where the line leaves the picture
+                    let far = pts.iter().filter(|p| inner.contains(**p)).max_by(|a, b| a.distance(rect.center()).total_cmp(&b.distance(rect.center())));
+                    if let Some(&p) = far {
+                        if label_at.is_none_or(|q| p.distance(rect.center()) > q.distance(rect.center())) {
+                            label_at = Some(p);
+                        }
+                    }
+                    painter.add(egui::Shape::line(pts, Stroke::new(1.0_f32, colour)));
+                }
+                if let (Some(p), Some(eq)) = (label_at, &l.label) {
+                    let font = egui::FontId::proportional(13.0);
+                    painter.text(p + vec2(1.0, 1.0), egui::Align2::CENTER_BOTTOM, eq, font.clone(), Color32::from_black_alpha(alpha));
+                    painter.text(p, egui::Align2::CENTER_BOTTOM, eq, font, colour);
                 }
             }
         }
@@ -1441,8 +1787,8 @@ impl Explorer {
             }
         }
 
-        // zoom box
-        if self.show_box {
+        // zoom box (not while flying)
+        if self.show_box && self.fly.is_none() {
             let (tr, ti) = self.target.unwrap_or((v.cr, v.ci));
             let (nx, ny) = (hx / self.zoom, hy / self.zoom);
             let stroke = Stroke::new(1.5_f32, YELLOW);
@@ -1451,5 +1797,29 @@ impl Explorer {
             painter.line_segment([c - vec2(6.0, 0.0), c + vec2(6.0, 0.0)], stroke);
             painter.line_segment([c - vec2(0.0, 6.0), c + vec2(0.0, 6.0)], stroke);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Flying moves the set number of frame heights a second (the same on a diagonal),
+    /// up is up, and E and Q zoom by the set factor.
+    #[test]
+    fn flying_moves_and_zooms() {
+        let v = View { cr: 0.5, ci: 0.5, hw: 0.1 };
+        // half a frame height a second for a second, in steps of a 60th
+        let fly = |keys, n: usize| (0..n).fold(v, |v, _| fly_move(v, keys, 1.0 / 60.0, (0.5, 2f64.ln())));
+        let right = fly((1.0, 0.0, 0.0), 60);
+        assert!((right.cr - 0.6).abs() < 1e-12 && right.ci == 0.5 && right.hw == 0.1, "{right:?}");
+        assert!(fly((0.0, 1.0, 0.0), 60).ci > 0.5 && fly((0.0, -1.0, 0.0), 60).ci < 0.5);
+        let diag = fly((-1.0, 1.0, 0.0), 60);
+        assert!(((diag.cr - 0.5).hypot(diag.ci - 0.5) - 0.1).abs() < 1e-12, "{diag:?}");
+        // E: x2 a second; Q: back out, never beyond the widest view
+        let zin = fly((0.0, 0.0, 1.0), 60);
+        assert!((zin.hw - 0.05).abs() < 1e-12 && (zin.cr, zin.ci) == (0.5, 0.5));
+        assert!((fly((0.0, 0.0, -1.0), 60).hw - 0.2).abs() < 1e-12);
+        assert_eq!(fly_move(View { hw: 40.0, ..v }, (0.0, 0.0, -1.0), 1.0, (0.5, 1.0)).hw, FLY_MAX_HW);
     }
 }

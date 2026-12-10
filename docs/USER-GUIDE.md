@@ -59,9 +59,31 @@ Only the settings you change most often are on screen. Everything else is in **p
 | **Home** | back to the whole picture |
 | **Ctrl+S** | save the image |
 | **Ctrl+L** | save the view as a location |
-| **Esc** | close the most recently opened popup |
+| **F** | start or stop flying (below) |
+| **Esc** | close the most recently opened popup, or with none open, stop flying |
 
 The keys work when no text box is being typed in.
+
+### Flying with the keyboard
+
+Turn on **🕹 Fly** (or press **F**) to move around the star-scapes with the keyboard:
+
+| key | effect |
+|---|---|
+| **W** or **↑** | move up |
+| **A** or **←** | move left |
+| **S** or **↓** | move down |
+| **D** or **→** | move right |
+| **E** | zoom in |
+| **Q** | zoom out |
+
+Hold the keys down to keep moving; two at once move diagonally (at the same speed) or move while zooming.
+- **There's always picture to move into.** While flying, the picture is rendered in square tiles, more than the window shows: a ring half a frame wide all round, and further ahead the way you're heading. The tiles nearest where you're going come first. Tiles already rendered are kept, so going back over the same ground is instant. The view never moves onto ground that isn't rendered yet, so no black edge shows: if the rendering falls behind, the view waits at the edge of what's there.
+- **It glides.** The picture moves smoothly, a fraction of a pixel at a time. All the tiles are coloured alike and searched with the same max coefficient, so they join up without seams and nothing flickers while you pan. Zooming in or out far enough (1.25 times) starts a new set of tiles at the new scale: with auto on, it gets its own max coefficient, and it fades in over the old one once it covers the window.
+- **Speed:** the slider next to the button, from 5% to 100%. **100% is the fastest the rendering keeps up with**, measured as you go, at most 3 frame heights or a 4 times zoom a second. The status bar shows the speeds. It's slower for bigger images, higher max coefficients and deeper views. Moving sideways across a wide image is quicker than moving up and down it, since there's less new ground each frame height.
+- **Settings:** auto max coefficient (or order) works as usual. Changing a setting while flying renders the tiles again. A smaller image (Image, in the settings strip) renders faster, so you can fly faster.
+- **Stopping:** let go, and a moment later a sharp render of exactly where you stopped fades in over the tiles. The **number line** and [transforms](#transforms) show only on that render: while you're moving, the tiles show the plain picture (with a transform, the picture it's taken of). Hovering over the picture shows its readout again once the sharp render is in. **Back** returns to where the flight started. Press **F** or **Esc**, or click **🕹 Fly** again, to stop flying; the yellow zoom box comes back.
+- **Measured:** on a 1024 × 1024 view, the window kept to a steady 60 frames a second while panning, zooming in and zooming out, both at order 3 with auto max coefficient, and at max coefficient 200, where the renders take about 2 seconds a frame.
 
 ### The toolbar
 
@@ -72,7 +94,9 @@ The keys work when no text box is being typed in.
 | **🏠 Home** | back to the home view: centred on i, half-width 0.75 |
 | **🌸 Snap to flowers** | when on, a click puts the zoom box on the centre of the largest flower near where you clicked (the simplest quadratic number within the box). The status bar names its polynomial. |
 | **📐 Lines** | when on, finds the lines of stars in the picture and draws them: up to 30, only where they have stars on them, brighter for stronger lines. Hovering on one says how many stars are on it. Right-click on one: **📐 Centre on the line here** moves the view onto it, and **🎬 Pan video along this line** starts a video that pans along it. See [Lines of stars](#lines-of-stars). |
+| **⭕ Mirrors** | when on, draws the simple circles and lines that stars gather along, labelled with their equations: the unit circle `\|z\| = 1`, the real axis, and circles centred on the real axis and upright lines with whole-number equations, such as `\|z − 1\| = 1` or `Re z = 1/2`, fanning out from the quadratic numbers they pass through. Worked out from the view rather than found in the picture, so they're drawn whether or not their stars show yet. Right-click on one to centre on it or pan a video along it, as with 📐 Lines. See [Mirrors](#mirrors-the-unit-circle-and-the-lines-of-the-quadratics). |
 | **📏 Number line** | when on, a number line runs along the real axis, labelled at steps of 1, 2 or 5 times a power of ten that follow the zoom, so deep down the labels show more decimals. When the real axis is out of view, it runs dashed along the edge nearest it. Saved images include it. |
+| **🕹 Fly** | move around with the keyboard (W A S D or the arrows, E and Q to zoom), with a speed slider beside it. See [Flying with the keyboard](#flying-with-the-keyboard). |
 | **➖ Zoom out** | zoom out by the zoom factor (at least ×2), keeping the centre |
 | **🔄 Refresh** | render the view again, e.g. after changing the resolution |
 | **View...** | the view's exact centre and half-width, which you can type into and **Go** to, or **Copy**; the zoom factor; **Show zoom box** |
@@ -264,7 +288,7 @@ It's a window of its own: put it beside the main window or on a second screen. C
 
 ### Path tab
 
-The table has a row per waypoint: its number (1 is the **Start**, the last the **Finish**), a name you can change, its **centre** and **half-width** (type into them; a red outline means the text can't be read), the **pan speed**, **keep flower size** and **follow line** settings for the way to the next waypoint, and how many frames that takes. **⏶ ⏷** reorder the waypoints, **✖** deletes one (there are always at least two).
+The table has a row per waypoint: its number (1 is the **Start**, the last the **Finish**), a name you can change, its **centre** and **half-width** (type into them; a red outline means the text can't be read), the **pan speed**, **keep flower size** and **follow line** settings for the way to the next waypoint, and how many frames that takes (when the pan follows a line, a length in seconds that you set: see [Following a line of stars](#following-a-line-of-stars)). **⏶ ⏷** reorder the waypoints, **✖** deletes one (there are always at least two).
 
 The half-width is half the frame's *height*, the same as the explorer's half-width; widescreen frames show more at the sides.
 
@@ -301,14 +325,18 @@ The flower keeps its exact size and shape, but the stars around it get about **4
 
 #### Following a line of stars
 
-A pan normally moves in a straight line, but the [lines of stars](#lines-of-stars) curve, and over a long pan a straight path drifts off them. **Follow line** makes the pan follow one exactly, passing over the stars on it.
+A pan normally moves in a straight line, but the [lines of stars](#lines-of-stars) curve, and over a long pan a straight path drifts off them. **Follow line** makes the pan follow one exactly, passing over the stars on it. You set where it starts, how fast it goes and how long it lasts; the waypoint it goes to is placed along the line for you.
 
-1. **Put the start waypoint on the line.** In the explorer, turn on **📐 Lines**, right-click on the line, choose **📐 Centre on the line here**, and use **Set to the explorer's view** (or **➕ Add the explorer's view**).
-2. **Put the next waypoint near the same line**, further along: within a tenth of a frame height of it.
-3. **Tick follow line** on the first waypoint's row. It renders the first waypoint's frame (a square one frame height across, at its max coefficient), finds the lines of stars there, and follows the one nearest both waypoints from the first until it reaches the second. Then it moves both waypoints exactly onto it. This takes about as long as rendering one frame; the status line says when it's done, or why no line was found.
-4. The pan then goes **along the line**, at the pan speed you set (measured along the curve). Zooming in or out on the way works as usual.
+The quickest way in: in the explorer, turn on **📐 Lines**, right-click on the line and choose **🎬 Pan video along this line**. To do it by hand:
 
-**Insert halfway** splits a followed line between the two halves, and deleting the waypoint between two halves of the same line joins them again. If you move a waypoint more than a frame height off its line afterwards, a note under the table says so: tick follow line off and on again to find the line again.
+1. **Put the waypoint the pan starts from on the line.** In the explorer, turn on **📐 Lines**, right-click on the line, choose **📐 Centre on the line here**, and use **Set to the explorer's view** (or **➕ Add the explorer's view**).
+2. **Put the next waypoint roughly the way you want to go.** It only sets the direction; it gets moved.
+3. **Tick follow line** on the first waypoint's row. It renders that waypoint's frame (a square one frame height across, at its max coefficient), finds the lines of stars there, and takes the one through the waypoint (within a tenth of a frame height) heading most nearly towards the next waypoint. This takes about as long as rendering one frame; the status line says when it's done, or why no line was found.
+4. **Set the speed and length.** The waypoint moves exactly onto the line, and the next one is placed along the line where the pan ends: its centre and half-width are greyed out, as the line sets them. The pan keeps the first waypoint's half-width (it doesn't zoom). Set **pan to the next** (how fast, in frame heights per frame, measured along the curve) and the length in seconds in the **to the next** column. Changing either moves the next waypoint along the line.
+
+**Waypoints along the line.** To see where the video goes, use **Insert halfway** on a followed pan (or right-click its thumbnail): it puts a waypoint on the line where the video passes, splitting the pan into two that follow the same line, one after the other. Each has its own speed and length; lengthening the first moves the waypoints after it along the line, and each later pan keeps its own length. Ticking follow line on a pan that starts where a followed line ends carries the same line on. Deleting a waypoint between two parts of the same line joins them again.
+
+If you change the centre of the waypoint a line starts from afterwards, it looks for the line through the new centre (heading the same way, for the same length); if there's none there, the pan goes straight. Changing its half-width keeps the lengths in seconds.
 
 ### Colour tab
 
@@ -320,6 +348,7 @@ A pan normally moves in a straight line, but the [lines of stars](#lines-of-star
   - **Each frame its own**: the colours of all the stars shift whenever the frame's highest value changes.
   - **Fixed from the waypoints** (the default): one range for the whole video, from the lowest value at any waypoint to the highest, so a given length has the same colour in every frame. The range is shown underneath. Early in a zoom only the bottom of the colormap is used, and higher colours appear as the max coefficient grows. Tick **Log scale** too, or the start's small values get only a sliver of the colormap.
   - **Fixed by hand**: type the range. **Measure** puts the waypoints' range back in. Values outside take the colormap's end colours.
+- **Pans keep their colours.** Wherever the video pans without zooming (waypoints of the same half-width), the whole pan uses one colour scale: the average of the scales at its waypoints, following the settings above. So each star keeps its colour as it crosses the screen, which also lets a pan's frames be made several times faster (see Reuse renders below). Where a pan meets a zoom, the scale can step slightly. The waypoints' frames are rendered first for this, as for steady brightness.
 
 The strip measures a fixed scale from its own thumbnails, so its brightness is a close guide to the video's, not exact.
 
@@ -331,7 +360,7 @@ The strip measures a fixed scale from its own thumbnails, so its brightness is a
 | **Root density** | per 100 square pixels of the video, the density auto aims for at the waypoints. Auto picks whatever max coefficient that needs, however slow, so check the render time before you start. |
 | **Copy the explorer's settings** | the main window's order, coefficients and root density |
 
-**The max coefficient at each waypoint** is set in the table: a number, or **auto** (the default), which chooses it for the root density at that waypoint's view, at the video's resolution. Along a zoom in, auto never gives a waypoint a lower value than the one before. **Auto everywhere** ticks auto at every waypoint.
+**The max coefficient at each waypoint** is set in the table: a number, or **auto** (the default), which chooses it for the root density at that waypoint's view, at the video's resolution. Along a zoom in, auto never gives a waypoint a lower value than the one before. Along a pan (the same half-width as the waypoint before), auto keeps the waypoint before's value, so the whole pan is rendered at one max coefficient: half the work of fading between two. **Auto everywhere** ticks auto at every waypoint.
 
 Between waypoints, every frame takes its max coefficient from a smooth curve through the waypoints' values: between two waypoints it grows by the same factor every frame, which is how the density says it should grow as the view shrinks at a steady rate. It never overshoots, so it can't fall during a zoom in. To shape it, insert a waypoint and set its value.
 
@@ -343,7 +372,15 @@ Between waypoints, every frame takes its max coefficient from a smooth curve thr
   | zoom ×10 into the flower around (1 + i√2)/3, max coefficient 49 → 155, 118 frames | 163 s | 25 s | 6.4× |
   | pan across half a frame height (max coefficient 62), 52 frames | 25 s | 1.8 s | 14× |
 
-  Each patch holds up to 6 frames' worth of pixels, about 24 bytes each at order 3: about 130 MB at 720p, 300 MB at 1080p and 720 MB at 4K, with up to two in memory at a time.
+  **Pans** go further. A patch is rendered in blocks, only as they come into view, so a pan renders each part of the plane once, however long or curved it is. Each block is also coloured once (pans keep their colours: see the Colour tab), so a pan's frame is just its blocks shifted into place and averaged down. Measured on a 12-core PC, on a pan along a line of stars (order 3, max coefficient 421, 2 × 2 smoothing):
+
+  | pan | before (0.4.0) | now | faster by |
+  |---|---|---|---|
+  | 720p, 90 frames, fading between max coefficients 421 and 425 | 27 s | 5.2 s | 5× |
+  | 720p, 90 frames, one max coefficient | 14 s | 3.1 s | 4.5× |
+  | 1080p, 300 frames, one max coefficient | 76 s | 10.5 s | 7× |
+
+  A zoom's patch holds up to 6 frames' worth of pixels, about 24 bytes each at order 3: about 130 MB at 720p, 300 MB at 1080p and 720 MB at 4K, with up to two in memory at a time. A pan keeps only the blocks its current frame shows.
 - **Fade in new coefficients** (on): the max coefficient is fractional between waypoints (6.4, say), but only whole coefficients exist. With fading, the frame is rendered at the values either side and blended, so new stars fade in over the frames instead of all appearing at once. It takes up to twice as long.
 
 ### Output tab
@@ -439,19 +476,25 @@ Each star is an algebraic number, and the patterns come from how these numbers r
 
 Amid the texture, stars often line up along curves: around a flower they curve out of it like the field lines of a magnet, and at higher orders the unit circle is one. **📐 Lines** finds them in the picture and draws them.
 
-**Strings of beads.** Take a polynomial p and a small one q, and the sequence p, p + q, p + 2q, p + 3q, ... Each has a root, a star, and as you go along the sequence the root moves a little each time, along a smooth curve: the curve where p(z)/q(z) is a real number. So the stars of such a sequence are beads on a curve. When q has small coefficients, many members fit within the max coefficient, and other sequences put their stars on nearly the same curve, so the beads show as a line.
+**Families of polynomials.** Take two polynomials p and q, and every mix of them a·p + b·q, for whole numbers a and b. All of their roots lie on one curve: the curve where p(z)/q(z) is a real number. So each such family puts its stars on a curve, and when the family has many members with small coefficients, they show as a line. The simplest members give the brightest stars on it. In between come the others, in the order of the fractions b/a, like the rational numbers on the real line wrapped onto the curve: zooming in shows ever more of them between the bright ones. The step from one star to the next changes at each bright star, so a line can look different on either side of one, but it's the same line.
 
-**The magnetic-field pattern around a flower.** Near a flower's centre β (a root of a quadratic f), the stars are about β − λ/μ, where μ moves on a grid as the polynomial changes (see [What you're looking at](#what-youre-looking-at)). A row of that grid is a string of beads whose step q is f times a small polynomial, and turning the row inside out (dividing by it) bends it into a circle through β. All the rows of one direction give circles that all touch at β, each smaller than the last: the field lines of a magnet with β at its middle. The flower's dark middle hides where they meet. The densest rows give the brightest lines. For example, around (7 + i√191)/24, a root of 12x² − 7x + 5, at order 4, the strongest lines all have steps that are 12x² − 7x + 5 times a small polynomial.
+**The magnetic-field pattern around a flower.** Near a flower's centre β (a root of a quadratic f), the stars are about β − λ/μ, where μ moves on a grid as the polynomial changes (see [What you're looking at](#what-youre-looking-at)). A row of that grid is a family p, p + q, p + 2q, … whose step q is f times a small polynomial, and turning the row inside out (dividing by it) bends it into a circle through β. All the rows of one direction give circles that all touch at β, each smaller than the last: the field lines of a magnet with β at its middle. The flower's dark middle hides where they meet. The densest rows give the brightest lines. For example, around (7 + i√191)/24, a root of 12x² − 7x + 5, at order 4, the strongest lines each hold a multiple of 12x² − 7x + 5.
 
-**The unit circle.** Palindromic polynomials, like `x⁶ + 2x⁵ − x⁴ + 3x³ − x² + 2x + 1`, read the same backwards. When p and q both do, p(z)/q(z) is real all round the unit circle, so their beads lie exactly on it. At high orders there are so many palindromic polynomials that the circle stands out as a bright line, many times denser than its surroundings.
+**The unit circle.** Palindromic polynomials, like `x⁶ + 2x⁵ − x⁴ + 3x³ − x² + 2x + 1`, read the same backwards. When p and q both do, p(z)/q(z) is real all round the unit circle, so their stars lie exactly on it. At high orders there are so many palindromic polynomials that the circle stands out as a bright line, many times denser than its surroundings.
 
-**What's drawn.** Up to 30 lines, each only where it has stars on it, and only if it has at least 3 times as many stars on it as would lie that close by chance (judged from the stars just beside it). Brighter lines are the stronger ones. A strand's stars drift slowly off any one exact curve, so each line shifts sideways (by up to 4 pixels) to stay on its stars, and bridges gaps of a few times its usual spacing. Finding them takes about a second for a large image, in the background ("finding the lines of stars…" shows meanwhile). Hovering on a line says how many stars are on it and its step q.
+**How they're found.** Each star and its nearest neighbours: if two neighbours belong to the same family, so do all the stars along their line, so the families that many pairs of neighbours share are the lines. Each is then traced right across the view, through its bright stars, and out and back in again if it leaves the view and returns.
+
+**What's drawn.** Up to 30 lines, each only where it has stars on it, and only if it has at least 3 times as many stars on it as would lie that close by chance (judged from the stars just beside it). Brighter lines are the stronger ones. A strand's stars drift slowly off any one exact curve, so each line shifts sideways (by up to 4 pixels) to stay on its stars, and bridges gaps of a few times its usual spacing. Finding them takes about a second for a large image, in the background ("finding the lines of stars…" shows meanwhile). Hovering on a line says how many stars are on it; right-click → Centre on the line here also names its family.
 
 **Why a line can vanish as you zoom in.** Near a flower, zooming in raises auto's max coefficient, and once it reaches the height of the square of the flower's quadratic (169 for 12x² − 7x + 5, which squared is 144x⁴ − 168x³ + 169x² − 70x + 25), that square takes over a wide area around the flower as a smooth glow, an *orb*, with no stars in it. The lines there vanish with the stars. Tick **Hide orbs** (Polynomials popup) to keep them: polynomials with a repeated root are then skipped, and the stars underneath show.
 
-**A pan video along a line.** Right-click on a line (with 📐 Lines on) and choose **🎬 Pan video along this line**, with an arrow for each way it heads on screen. That starts a new video project of two waypoints, the view's size, 3 frame heights apart along the line, with **follow line** on, so the pan follows the line exactly. Change the zoom, pan speed and so on in the video window as usual.
+**A pan video along a line.** Right-click on a line (with 📐 Lines on) and choose **🎬 Pan video along this line**, with an arrow for each way it heads on screen. That starts a new video project of two waypoints, the view's size, 3 frame heights apart along the line, with **follow line** on, so the pan follows the line exactly. In the video window, set the pan's speed and its length in seconds; the finish moves along the line to suit.
 
 **Following one in a video.** A video can pan exactly along one ([Following a line of stars](#following-a-line-of-stars)).
+
+#### Mirrors: the unit circle and the lines of the quadratics
+
+**⭕ Mirrors** draws the simplest of a kind of line you can predict without looking at the stars. For whole numbers a, b and c, the circle c·|z|² − 2a·Re z − b = 0 (centred on the real axis; an upright line when c = 0) is a mirror: polynomials built to have their roots in mirror-image pairs across it put them exactly on it. The unit circle is the simplest (the palindromic polynomials), then circles like |z − 1| = 1 and lines like Re z = 1/2. Through each quadratic number pass a fan of them, one for each fraction slope, so they spread out from the flowers. The simpler the equation, the more stars on it; they show best at higher orders and deeper zooms. Up to 12 are drawn, the simplest first, each labelled near where it leaves the picture, and the real axis when it's in view.
 
 The [README](../README.md#why-the-patterns-look-the-way-they-do) explains more, with references. For a readable introduction, see John Baez's essay *The Beauty of Roots*, and the paper *Algebraic Number Starscapes* by Harriss, Stange and Trettel.
 

@@ -79,11 +79,11 @@ Turn on **🕹 Fly** (or press **F**) to move around the star-scapes with the ke
 
 Hold the keys down to keep moving; two at once move diagonally (at the same speed) or move while zooming.
 - **There's always picture to move into.** While flying, the picture is rendered in square tiles, more than the window shows: a ring half a frame wide all round, and further ahead the way you're heading. The tiles nearest where you're going come first. Tiles already rendered are kept, so going back over the same ground is instant. The view never moves onto ground that isn't rendered yet, so no black edge shows: if the rendering falls behind, the view waits at the edge of what's there.
-- **It glides.** The picture moves smoothly, a fraction of a pixel at a time. All the tiles are coloured alike and searched with the same max coefficient, so they join up without seams and nothing flickers while you pan. Zooming in or out far enough (1.25 times) starts a new set of tiles at the new scale: with auto on, it gets its own max coefficient, and it fades in over the old one once it covers the window.
-- **Speed:** the slider next to the button, from 5% to 100%. **100% is the fastest the rendering keeps up with**, measured as you go, at most 3 frame heights or a 4 times zoom a second. The status bar shows the speeds. It's slower for bigger images, higher max coefficients and deeper views. Moving sideways across a wide image is quicker than moving up and down it, since there's less new ground each frame height.
+- **It glides.** The picture moves smoothly, a fraction of a pixel at a time. All the tiles are coloured alike and searched with the same max coefficient, so they join up without seams and nothing flickers while you pan. Zooming starts new sets of tiles at the new scale, each rendered for where the zoom will have got to by the time it's done: with auto on, each gets its own max coefficient, and it fades in over the old one once it covers the window.
+- **Speed:** the slider next to the button, from 5% to 100%. **100% is the fastest the rendering keeps up with**, measured as you go, at most 3 frame heights or a 16 times zoom a second. The status bar shows the speeds. It's slower for bigger images, higher max coefficients and deeper views. Moving sideways across a wide image is quicker than moving up and down it, since there's less new ground each frame height.
 - **Settings:** auto max coefficient (or order) works as usual. Changing a setting while flying renders the tiles again. A smaller image (Image, in the settings strip) renders faster, so you can fly faster.
 - **Stopping:** let go, and a moment later a sharp render of exactly where you stopped fades in over the tiles. The **number line** and [transforms](#transforms) show only on that render: while you're moving, the tiles show the plain picture (with a transform, the picture it's taken of). Hovering over the picture shows its readout again once the sharp render is in. **Back** returns to where the flight started. Press **F** or **Esc**, or click **🕹 Fly** again, to stop flying; the yellow zoom box comes back.
-- **Measured:** on a 1024 × 1024 view, the window kept to a steady 60 frames a second while panning, zooming in and zooming out, both at order 3 with auto max coefficient, and at max coefficient 200, where the renders take about 2 seconds a frame.
+- **Measured:** on a 1024 × 1024 view, the window kept to a steady 60 frames a second while panning, zooming in and zooming out, both at order 3 with auto max coefficient, and at max coefficient 200, where the renders take about 2 seconds a frame. At 50% speed with auto max coefficient, zooming went at about 4 times a second on a 512 × 512 view and 2.6 times a second on a 1024 × 1024 one, in and out.
 
 ### The toolbar
 
@@ -140,29 +140,34 @@ Tick **auto** next to **Order** or **Max coefficient** and it's chosen for you, 
 
 Some densities to try: 4 gives a fine, even star field. Around 0.1–0.5 gives sparse, distinct stars that show their arrangement. Above 30, the stars blur into texture.
 
-**Render times.** The Polynomials popup shows how much work each pixel takes ("searched in ~N steps"). Render time grows with *steps × pixels*. Measured at 256 × 256 on a 12-core PC (1024 × 1024 takes about 16 times as long):
+**Render times.** The Polynomials popup shows how much work a pixel takes in a wide view ("searched in ~N steps"). Measured at 256 × 256 on a 12-core PC, for views 4 wide (1024 × 1024 takes about 10 times as long):
 
 | settings | steps per pixel | 256 × 256 |
 |---|---|---|
 | order 3, max 12 | ~300 | instant |
-| order 4, max 32 | ~2 000 | under 1 s |
-| order 5, max 12 | ~900 | about ½ s |
-| order 6, max 8 | ~2 700 | about 1 s |
-| order 8, max 4 | ~4 000 | about 1½ s |
-| order 8, max 10 | ~100 000 | ½ min away from the real axis, 2 min across it |
+| order 4, max 32 | ~2 000 | about 1 s |
+| order 5, max 12 | ~900 | about ⅕ s |
+| order 6, max 8 | ~2 700 | about ⅓ s |
+| order 8, max 4 | ~4 000 | about ½ s |
+| order 8, max 10 | ~100 000 | 1½ min for a view 3 wide; 1 s for a 128 × 128 view 0.4 wide |
 
-**Zoomed-in views are much faster than the step count suggests.**
-- **How:** neighbouring pixels share most of their candidate polynomials, so one search serves a whole tile of pixels, with exactly the same picture. The program measures what that saves for each view and uses tiles when they're faster, which is almost always once you've zoomed in. The deeper you go and the bigger the max coefficient, the more it saves.
+**Zoomed-in views are much faster than the step count suggests.** Two things make them fast, and the program measures for each view which way is quickest. Either way you get exactly the same picture.
+- **Sphere decoding:** a search that finds the best polynomial for all its coefficients at once (see the [developer guide](DEVELOPER.md#sphere-decoding-all-the-coefficients-at-once)). Its time hardly depends on the max coefficient, so deep views, and above all high orders, stay quick however far you zoom.
+- **Tiles:** neighbouring pixels share most of their candidate polynomials, so one search can serve a whole tile of pixels.
 - **Examples with auto max coefficient**, 1080p:
 
-  | view | pixel by pixel | with tiles |
+  | view | before (version 0.4.1) | now |
   |---|---|---|
-  | order 4, half-height 2×10⁻⁴ (max coefficient 120) | 4 minutes | 2 s |
-  | order 4, half-height 3×10⁻⁶ (max coefficient 642) | 1¾ hours | 20 s |
-  | order 3, half-height 10⁻⁷ (max coefficient 23 808) | 14 minutes | 20 s |
+  | order 4, half-height 2×10⁻⁴ (max coefficient 120) | 1.7 s | 0.45 s |
+  | order 4, half-height 3×10⁻⁶ (max coefficient 642) | 19 s | 0.4 s |
+  | order 3, half-height 10⁻⁷ (max coefficient 23 808) | 18 s | 0.5 s |
+  | order 5, half-height 10⁻⁸ (max coefficient 1235) | 2½ minutes | 0.8 s |
+  | order 7, half-height 10⁻⁶ (max coefficient 51) | 41 s | 1.8 s |
+  | order 7, half-height 10⁻⁸ (max coefficient 162) | 20 minutes | 2.2 s |
 
-- **Fixed max coefficient:** at order 3 with max coefficient 3000, a 1280 × 720 view 10⁻⁷ wide takes about 0.03 s.
-- **The real axis** (the horizontal line through 0): views that cross or hug it are slower, and are searched pixel by pixel there. Views centred exactly on it are twice as fast, because the picture is mirror-symmetric.
+  At this density a 1080p frame now takes about the same time at any depth: under half a second at orders 3 and 4, under 1 s at order 5 and about 2 s at order 7.
+- **Fixed max coefficient:** at order 3 with max coefficient 3000, a 1280 × 720 view 10⁻⁷ wide takes about 0.02 s.
+- **The real axis** (the horizontal line through 0): views that hug it used to be much slower, but sphere decoding doesn't mind it. At order 3 with max coefficient 3000, a 1280 × 720 view 10⁻⁷ wide just above the axis takes 0.1 s (about 2 minutes before). Views centred exactly on it can be faster still when searched pixel by pixel, because the picture is mirror-symmetric.
 
 ---
 
@@ -429,9 +434,10 @@ When it's done, the Output tab has **Show in folder** and **▶ Play**. Closing 
 | the same view range, with 2 × 2 smoothing | 234 | about 3½ minutes |
 
 These were measured before tiles were used at auto's star density, so they're now faster. Deep frames get much cheaper per pixel (see [Render times](#which-polynomials-order-max-coefficient-and-root-density) in the explorer). So long auto zooms are practical:
-- **Order 4** to max coefficients in the hundreds: about 20 s per 1080p frame at max coefficient 642, instead of nearly 2 hours.
-- **Order 3** to tens of thousands.
-- **The real axis:** stay away from it. A frame there takes about 2 minutes at 720p and max coefficient 3000.
+- **Order 4** to max coefficients in the hundreds: about 0.4 s per 1080p frame at max coefficient 642 (19 s before sphere decoding, and nearly 2 hours before tiles).
+- **Order 3** to tens of thousands: about 0.5 s per 1080p frame at max coefficient 23 808.
+- **Higher orders:** about 1 s per 1080p frame at order 5 and 2 s at order 7, even at half-height 10⁻⁸.
+- **The real axis** is no longer slow: a 720p frame just above it takes 0.1 s at max coefficient 3000 (about 2 minutes before).
 
 ### Projects: saving and rendering later
 
@@ -524,7 +530,7 @@ The [README](../README.md#why-the-patterns-look-the-way-they-do) explains more, 
 |---|---|
 | "Windows protected your PC" | **More info → Run anyway** (the program is unsigned) |
 | the window doesn't open in a virtual machine or remote desktop | the program needs OpenGL 2.0 graphics, which some VMs and remote sessions lack. Run it on a normal desktop. |
-| a render takes too long | **Cancel**, then lower the order, the max coefficient or the resolution. Views across the real axis are slower, so try zooming to one side of it. |
+| a render takes too long | **Cancel**, then lower the order, the max coefficient or the resolution. Wide views with a large max coefficient are the slowest; deep views are quick. |
 | the image turns blocky after extreme zooming | the limit of 64-bit precision (half-width below about 10⁻¹² of the centre's size). Zoom out a little. |
 | the image is almost all black | lower **max %** or **min %**, lower **n**, raise **gamma**, or switch to **−log(residual)** |
 | the image is washed out or hazy | raise **n**, **max %** or **min %**, or **contrast** |

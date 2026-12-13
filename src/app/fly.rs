@@ -27,16 +27,20 @@ pub const TILE: usize = 128;
 pub const RING: f64 = 0.5;
 /// ... and this much more on the side(s) the flight is heading.
 pub const AHEAD: f64 = 0.5;
-/// A new level starts when the view's pixel size is this many times its level's (or its
-/// inverse).
+/// A new level starts when the pixel size the view will have by the time it's rendered
+/// is this many times the newest level's (or its inverse).
 pub const LEVEL_STEP: f64 = 1.25;
+/// At full speed, the zoom while a level renders: each level is rendered for where the
+/// zoom will be when it's done, so the one drawn is magnified at most this much before
+/// the next replaces it.
+pub const ZOOM_STEP: f64 = 1.6;
 /// The view may zoom in until the finest level drawn is magnified this many times.
 const MAX_BLUR: f64 = 2.0;
 /// However fast the rendering, flying is no faster than this many frame heights a
 /// second...
 pub const MAX_PAN: f64 = 3.0;
 /// ... or this much zoom a second, so it stays easy to steer.
-pub const MAX_ZOOM: f64 = 4.0;
+pub const MAX_ZOOM: f64 = 16.0;
 /// A new level, and the sharp render when the flight stops, fade in over this long.
 pub const FADE_SECS: f32 = 0.2;
 /// Tiles handed to the graphics card each frame, at most.
@@ -140,6 +144,10 @@ struct Level {
     batches: usize,
     /// since when it's been drawn (fading in): once it first covers the screen
     shown_at: Option<Instant>,
+    /// when it was made, and whether the time its first batch (all of its screen) took has
+    /// been noted
+    born: Instant,
+    timed: bool,
     tx: Option<mpsc::Sender<Vec<TileKey>>>,
     rx: mpsc::Receiver<Msg>,
     cancel: Arc<AtomicBool>,
@@ -189,7 +197,7 @@ impl Level {
                     let Some(r) = render_axes(&plan, re, im, threads, &c2, &rows) else { return };
                     let secs = t0.elapsed().as_secs_f64();
                     if measure {
-                        let own = Stats::new(&r).scale(&style);
+                        let own = Stats::binned(&r).scale(&style);
                         scale = Some(scale.map_or(own, |s| Scale::mix(&[(s, 0.5), (own, 0.5)])));
                         measure = false;
                     }
@@ -205,7 +213,7 @@ impl Level {
                 }
             }
         });
-        Level { d, scale: base.filter(|_| !measure), tiles: HashMap::new(), pending: HashSet::new(), ready: Vec::new(), batches: 0, shown_at: None, tx: Some(tx), rx, cancel }
+        Level { d, scale: base.filter(|_| !measure), tiles: HashMap::new(), pending: HashSet::new(), ready: Vec::new(), batches: 0, shown_at: None, born: Instant::now(), timed: !measure && base.is_some(), tx: Some(tx), rx, cancel }
     }
 
     /// How faded in it is (0 to 1).
@@ -250,6 +258,10 @@ pub struct Flight {
     pub rate: f64,
     /// the way it's heading (unit, or zero)
     heading: (f64, f64),
+    /// how fast it's zooming in (ln of the zoom a second; negative zooming out)
+    pub zoom_rate: f64,
+    /// how long a new level takes to render its screen (a running average), once known
+    level_secs: Option<f64>,
     /// since when no key has been held
     pub still_since: Option<Instant>,
     /// how far the sharp render of a stopped flight has faded in over the tiles
@@ -277,6 +289,8 @@ impl Flight {
             predictor: Arc::default(),
             rate: (size.0 * size.1) as f64 / secs.max(0.02),
             heading: (0.0, 0.0),
+            zoom_rate: 0.0,
+            level_secs: None,
             still_since: Some(Instant::now()),
             top_alpha: 1.0,
             final_key: Some(key),
@@ -321,9 +335,20 @@ impl Flight {
     }
 
     /// The fastest speeds the renders keep up with, times `speed` percent: frame heights
-    /// a second heading `dir` (up if zero), and ln of the zoom a second.
+    /// a second heading `dir` (up if zero), and ln of the zoom a second: `ZOOM_STEP` in
+    /// the time a new level takes, once that's been timed.
     pub fn rates(&self, speed: f64, dir: (f64, f64)) -> (f64, f64) {
-        max_rates(self.rate, self.size, dir).map(|r| r * speed / 100.0).into()
+        let [pan, mut zoom] = max_rates(self.rate, self.size, dir);
+        if let Some(t) = self.level_secs {
+            zoom = (ZOOM_STEP.ln() / t.max(1e-3)).min(MAX_ZOOM.ln());
+        }
+        (pan * speed / 100.0, zoom * speed / 100.0)
+    }
+
+    /// How long a new level takes to render its screen: as timed, or until then, a
+    /// frame's worth of samples at the rate the tiles render.
+    fn level_time(&self) -> f64 {
+        self.level_secs.unwrap_or((self.size.0 * self.size.1) as f64 / self.rate.max(1.0))
     }
 
     /// How many of a grid of points over the frame of `v` nothing drawn covers (the
@@ -370,6 +395,15 @@ impl Flight {
         self.heading = if n > 0.0 { (x / n, y / n) } else { (0.0, 0.0) };
     }
 
+    /// Where the zoom will have got to by the time a level's screen is rendered, at the
+    /// rate it's zooming now (no further than `MAX_BLUR` either way). Zooming out, it's
+    /// twice as far: a level has to cover the screen until the next one is done, too.
+    pub fn lead_view(&self) -> View {
+        let secs = self.level_time() * if self.zoom_rate < 0.0 { 2.0 } else { 1.0 };
+        let ahead = (self.zoom_rate * secs).clamp(-MAX_BLUR.ln(), MAX_BLUR.ln());
+        View { hw: self.view.hw * (-ahead).exp(), ..self.view }
+    }
+
     /// Picks up finished tiles. Returns whether some are still waiting to be drawn.
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
         let mut any = false;
@@ -385,6 +419,11 @@ impl Flight {
                             // (over about the last second of rendering)
                             let k = 1.0 - (-secs).exp();
                             self.rate += k * (samples as f64 / secs - self.rate);
+                        }
+                        if done && !l.timed {
+                            l.timed = true;
+                            let t = l.born.elapsed().as_secs_f64();
+                            self.level_secs = Some(self.level_secs.map_or(t, |x| 0.5 * (x + t)));
                         }
                         if done {
                             l.batches = l.batches.saturating_sub(1);
@@ -411,10 +450,11 @@ impl Flight {
         any
     }
 
-    /// Starts a new level when the view's pixel size is `LEVEL_STEP` from the newest
-    /// level's (once that level covers the screen), and fades in a level that has just
-    /// come to cover it. `want(view)` is what to search for in a view; `shown` is the last
-    /// render's colour scale and what it was searched for.
+    /// Starts a new level when the pixel size the view will have once it's rendered (see
+    /// `lead_view`) is `LEVEL_STEP` from the newest level's (once that level covers the
+    /// screen), and fades in a level that has just come to cover it. `want(view)` is what
+    /// to search for in a view; `shown` is the last render's colour scale and what it was
+    /// searched for.
     pub fn update_levels(&mut self, ctx: &egui::Context, want: impl Fn(View) -> Want, style: Style, shown: Option<(Scale, Search)>, threads: usize) {
         let v = self.view;
         let s = spacing(v, self.size.1);
@@ -435,11 +475,11 @@ impl Flight {
                 self.levels.push(l);
             }
             Some(top) => {
-                let ratio = top.d / s;
+                // rendered for where the zoom will be when it's done
+                let at = self.lead_view();
+                let d = spacing(at, self.size.1);
+                let ratio = top.d / d;
                 if top.shown_at.is_some() && (ratio > LEVEL_STEP || ratio < 1.0 / LEVEL_STEP) {
-                    // half a step ahead of the zoom
-                    let d = if ratio > 1.0 { s / LEVEL_STEP.sqrt() } else { s * LEVEL_STEP.sqrt() };
-                    let at = View { hw: d * (self.size.1.max(2) - 1) as f64 / 2.0, ..v };
                     let base = top.scale;
                     let l = Level::new(ctx, d, want(at), &self.predictor, style, base, true, threads);
                     while self.levels.len() > 1 {
@@ -459,12 +499,14 @@ impl Flight {
         let inside = shown.filter(|s| (s.1 - l.d).abs() <= 1e-9 * l.d).map(|s| s.0);
         let v = self.view;
         let (x0, x1, y0, y1) = frame_rect(v, self.size);
+        let lead = frame_rect(self.lead_view(), self.size);
+        let (x0, x1, y0, y1) = (x0.min(lead.0), x1.max(lead.1), y0.min(lead.2), y1.max(lead.3));
         let (r, a) = (RING * 2.0 * v.hw, AHEAD * 2.0 * v.hw);
         let (ux, uy) = self.heading;
         let area = (x0 - r - a * (-ux).max(0.0), x1 + r + a * ux.max(0.0), y0 - r - a * (-uy).max(0.0), y1 + r + a * uy.max(0.0));
         // the point ahead: beyond the frame's leading edge (the centre when still)
         let (cx, cy) = (v.cr + ux * ((x1 - x0) / 2.0 + a), v.ci + uy * ((y1 - y0) / 2.0 + a));
-        let on_screen: HashSet<TileKey> = tiles_over((x0, x1, y0, y1), l.d).into_iter().collect();
+        let on_screen: HashSet<TileKey> = tiles_over(lead, l.d).into_iter().collect();
         let mut keys: Vec<(bool, f64, TileKey)> = tiles_over(area, l.d)
             .into_iter()
             .filter(|k| !l.tiles.contains_key(k) && !l.pending.contains(k))
@@ -495,7 +537,7 @@ impl Flight {
         if self.levels[i].scale.is_some() {
             keys.truncate(per);
         } else {
-            let (l, on) = (&self.levels[i], tiles_over(frame_rect(self.view, self.size), self.levels[i].d));
+            let (l, on) = (&self.levels[i], tiles_over(frame_rect(self.lead_view(), self.size), self.levels[i].d));
             keys.retain(|k| on.contains(k) && !l.tiles.contains_key(k));
         }
         if keys.is_empty() {
@@ -551,7 +593,7 @@ impl Flight {
 /// The fastest speeds rendering at `rate` samples a second keeps up with, for a `w` x `h`
 /// frame: frame heights a second heading `dir` (up if zero), when each frame height
 /// moved brings a strip of new ground the width of the frame and its ring; and ln of the
-/// zoom a second, when each `LEVEL_STEP` of zoom needs a frame's worth of new samples;
+/// zoom a second, when each `ZOOM_STEP` of zoom needs a frame's worth of new samples;
 /// at most `MAX_PAN` and `MAX_ZOOM`.
 pub fn max_rates(rate: f64, (w, h): (usize, usize), dir: (f64, f64)) -> [f64; 2] {
     let (w, h) = (w.max(1) as f64, h.max(1) as f64);
@@ -559,7 +601,7 @@ pub fn max_rates(rate: f64, (w, h): (usize, usize), dir: (f64, f64)) -> [f64; 2]
     let (ux, uy) = if n > 0.0 { (dir.0 / n, dir.1 / n) } else { (0.0, 1.0) };
     let ring = 2.0 * RING * h;
     let per_height = h * (ux.abs() * (h + ring) + uy.abs() * (w + ring));
-    [(rate / per_height).min(MAX_PAN), (LEVEL_STEP.ln() * rate / (w * h)).min(MAX_ZOOM.ln())]
+    [(rate / per_height).min(MAX_PAN), (ZOOM_STEP.ln() * rate / (w * h)).min(MAX_ZOOM.ln())]
 }
 
 #[cfg(test)]
@@ -653,7 +695,7 @@ mod tests {
         assert_eq!(f.guard(right, shown, d), right);
         assert_eq!(f.uncovered(right, None), 0);
 
-        // zooming in 1.2 times keeps the level; 1.3 times starts one half a step further in
+        // standing still, zooming in 1.2 times keeps the level; 1.3 times starts one there
         f.view = View { hw: v.hw / 1.2, ..v };
         f.update_levels(&ctx, |_| Want::Exactly(search()), Style::default(), None, 1);
         assert_eq!(f.levels.len(), 1);
@@ -661,18 +703,38 @@ mod tests {
         f.update_levels(&ctx, |_| Want::Exactly(search()), Style::default(), None, 1);
         assert_eq!(f.levels.len(), 2);
         let s = spacing(f.view, 256);
-        assert!((f.levels[1].d - s / LEVEL_STEP.sqrt()).abs() < 1e-12 * s);
+        assert!((f.levels[1].d - s).abs() < 1e-12 * s);
         assert!(f.levels[1].shown_at.is_none(), "drawn once it covers the screen");
+
+        // while zooming, a level is made for where the zoom will be once it's rendered: at
+        // a 1.5 times zoom per frame's render time, 1.5 times further in, so one starts
+        // although the view itself has only zoomed 1.1 times; and its screen comes first
+        let mut g = flight(v);
+        g.update_levels(&ctx, |_| Want::Exactly(search()), Style::default(), None, 1);
+        g.view = View { hw: v.hw / 1.1, ..v };
+        g.zoom_rate = 1.5f64.ln() * g.rate / (512.0 * 256.0);
+        let lead = g.lead_view();
+        assert!((lead.hw - g.view.hw / 1.5).abs() < 1e-12);
+        g.update_levels(&ctx, |_| Want::Exactly(search()), Style::default(), None, 1);
+        assert_eq!(g.levels.len(), 2);
+        let d = spacing(lead, 256);
+        assert!((g.levels[1].d - d).abs() < 1e-12 * d);
+        let want = g.wanted(&g.levels[1], None);
+        let on = tiles_over(frame_rect(lead, g.size), d);
+        assert!(want[..on.len()].iter().all(|k| on.contains(k)));
+        // zooming out, it's made further out, never more than MAX_BLUR
+        g.zoom_rate = -100.0;
+        assert!((g.lead_view().hw - g.view.hw * MAX_BLUR).abs() < 1e-12);
     }
 
     /// The pan speed is what the renders keep up with: each frame height moved needs a
     /// strip the frame's width plus its ring, so moving sideways across a wide frame is
-    /// quicker than moving up it. Zooming by LEVEL_STEP takes a frame's worth of samples.
+    /// quicker than moving up it. Zooming by ZOOM_STEP takes a frame's worth of samples.
     #[test]
     fn speeds_follow_the_render_rate() {
         let [up, zoom] = max_rates(1e6, (1000, 500), (0.0, 1.0));
         assert!((up - 1e6 / (500.0 * 1500.0)).abs() < 1e-9);
-        assert!((zoom - LEVEL_STEP.ln() * 1e6 / 5e5).abs() < 1e-9);
+        assert!((zoom - ZOOM_STEP.ln() * 1e6 / 5e5).abs() < 1e-9);
         let [side, _] = max_rates(1e6, (1000, 500), (-1.0, 0.0));
         assert!((side - 1e6 / (500.0 * 1000.0)).abs() < 1e-9 && side > up);
         // twice the rate, twice the speed

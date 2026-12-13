@@ -552,11 +552,14 @@ impl Explorer {
             f.moved = true;
             f.rebased = false;
             f.head(x, y);
-            let next = fly_move(f.view, (x, y, z), dt, f.rates(speed, (x, y)));
+            let rates = f.rates(speed, (x, y));
+            f.zoom_rate = z * rates.1;
+            let next = fly_move(f.view, (x, y, z), dt, rates);
             f.view = f.guard(next, shown.map(|s| s.0), shown.map_or(f64::INFINITY, |s| s.1));
             f.still_since = None;
             ctx.request_repaint();
         } else if f.still_since.is_none() {
+            f.zoom_rate = 0.0;
             f.still_since = Some(Instant::now());
         }
         let want = |view: View| if auto { Want::Auto { base, view, target, auto_order } } else { Want::Exactly(base) };

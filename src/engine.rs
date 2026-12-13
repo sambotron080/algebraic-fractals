@@ -34,12 +34,18 @@
 //! and memory to the table alone (a few MB rather than many GB).
 //! E.g. order 4, M = 32: 1.16e9 polynomials (18.6 GB) -> ~4e3 + ~1.4e5 steps.
 //!
+//! Sphere decoding (sphere.rs) searches all the coefficients at once instead, by
+//! lattice reduction; its cost doesn't grow with the max coefficient, so it is used
+//! wherever it is cheaper, which is most views past the shallowest.
+//!
 //! In deep views one search serves a whole tile of pixels (see "tiles" below).
 
 use std::ops::{Add, Mul};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
+
+mod sphere;
 
 // ---------------------------------------------------------------- complex numbers
 
@@ -277,6 +283,8 @@ pub struct Plan {
     root_zero: bool,
     /// skip polynomials with a repeated root (Coefs::no_orbs; see `squarefree`)
     no_orbs: bool,
+    /// sphere decoding (see sphere.rs) can be used: not for the conjugate quadratic
+    sphere: bool,
 }
 
 fn primes_upto(n: i32) -> Vec<i32> {
@@ -381,7 +389,8 @@ impl Plan {
         };
 
         let root_zero = coefs.zero_root && !legacy;
-        Ok(Plan { nterms, split, chunk, table_powers: (0..split).collect(), lists, first_nonneg, max_abs, legacy, lattice, root_zero, no_orbs: coefs.no_orbs })
+        let sphere = !legacy && nterms <= sphere::MAXD;
+        Ok(Plan { nterms, split, chunk, table_powers: (0..split).collect(), lists, first_nonneg, max_abs, legacy, lattice, root_zero, no_orbs: coefs.no_orbs, sphere })
     }
 
     /// Number of entries in the direct search's table (in one chunk of it, if it's
@@ -948,9 +957,13 @@ struct Solver<'a> {
     /// the last solve used the direct search although the lattice search applies
     /// (it gave up, or was skipped after giving up nearby)
     direct: bool,
-    /// work done so far (table entries built and looked at, queries made): a
-    /// deterministic measure of search cost
+    /// work done so far (table entries built and looked at, queries made, and sphere
+    /// decoding's work in the same units): a deterministic measure of search cost
     work: u64,
+    /// search by sphere decoding (see sphere.rs), falling back to the searches here
+    /// where it gives up
+    use_sphere: bool,
+    sphere: sphere::Sphere,
 }
 
 impl<'a> Solver<'a> {
@@ -976,7 +989,22 @@ impl<'a> Solver<'a> {
             over: false,
             direct: false,
             work: 0,
+            use_sphere: false,
+            sphere: sphere::Sphere::new(),
         }
+    }
+
+    /// Searches by sphere decoding from now on, where the plan allows it.
+    fn with_sphere(mut self, on: bool) -> Self {
+        self.use_sphere = on && self.plan.sphere;
+        // Giving up bounds the cost of falling back to the other searches: about their
+        // typical work. Where the ball is flat (on and next to the real axis, where many
+        // polynomials tie within rounding) they fall back to the direct search, which
+        // costs far more, so sphere decoding is given 16 times longer there.
+        let steps = self.plan.steps().max(1.0);
+        self.sphere.budget = steps as u64;
+        self.sphere.patience = (16.0 * steps) as u64;
+        self
     }
 
     /// Every sum of one term from each of `powers` into self.raw, with the
@@ -1072,9 +1100,19 @@ impl<'a> Solver<'a> {
         if x.re == 0.0 && x.im == 0.0 {
             return false; // p(0) = c0 needs no search, and tiles avoid it
         }
+        let start = hits.len();
+        if self.use_sphere {
+            let w0 = self.sphere.work();
+            let got = self.sphere.collect(plan, x, r, cap, hits);
+            self.work += self.sphere.work() - w0;
+            if let Some(fits) = got {
+                self.over = !fits;
+                return fits;
+            }
+            hits.truncate(start); // it gave up part way
+        }
         let (tol, mags) = self.set_x(x);
         let mut out = vec![0; plan.nterms];
-        let start = hits.len();
         if let Some(ls) = &plan.lattice {
             let ls = if x.norm2() <= 1.0 { &ls[0] } else { &ls[1] };
             let col = Collect { hits: Some(&mut *hits), cap, over: false };
@@ -1106,6 +1144,23 @@ impl<'a> Solver<'a> {
                 out[1] = *lists[1].iter().filter(|&&c| c > 0).min().unwrap();
             }
             return out[0].unsigned_abs() as f64;
+        }
+        if self.use_sphere {
+            // (the start must have no repeated root if those are hidden; 1 + x + … + xⁿ has none)
+            let any;
+            let start = match warm {
+                Some(w) if !plan.no_orbs || squarefree(w) => w,
+                _ => {
+                    any = plan.any_poly();
+                    &any[..]
+                }
+            };
+            let w0 = self.sphere.work();
+            let got = self.sphere.solve(plan, x, start, out);
+            self.work += self.sphere.work() - w0;
+            if let Some(d) = got {
+                return d;
+            }
         }
         let (tol, mags) = self.set_x(x);
 
@@ -1472,8 +1527,8 @@ pub fn render_axes(
     cancel: &AtomicBool,
     rows_done: &AtomicUsize,
 ) -> Option<Render> {
-    let method = choose_method(plan, &re_axis, &im_axis);
-    render_with(plan, re_axis, im_axis, threads, cancel, rows_done, method)
+    let (method, sphere) = choose_method(plan, &re_axis, &im_axis);
+    render_using(plan, re_axis, im_axis, threads, cancel, rows_done, method, sphere)
 }
 
 // ---------------------------------------------------------------- tiles
@@ -1503,6 +1558,9 @@ const TILE_PIXEL: f64 = 10.0;
 const TILE_MARGIN: f64 = 1.25;
 /// Shortlists longer than this are never worth it, and the choice stops looking there.
 const CHOOSE_CAP: usize = 1 << 17;
+/// Without sphere decoding, the searches aren't measured where its typical search costs
+/// this many times sphere decoding's (see `costs`).
+const SPHERE_CLEAR: f64 = 8.0;
 
 /// How render_with covers the pixels: row by row, searching each pixel, or in
 /// square tiles of the given side with one search each.
@@ -1539,25 +1597,83 @@ impl Rect {
     }
 }
 
-fn choose_method(plan: &Plan, re: &[f64], im: &[f64]) -> Method {
-    choose(plan, re, im).0
-}
-
-/// How to render the grid (re, im), and the predicted work per pixel relative to
-/// searching every pixel (1 for Rows).
-fn choose(plan: &Plan, re: &[f64], im: &[f64]) -> (Method, f64) {
+fn choose_method(plan: &Plan, re: &[f64], im: &[f64]) -> (Method, bool) {
     let c = costs(plan, re, im);
-    (c.method, c.chosen / c.rows)
+    (c.method, c.sphere)
 }
 
-/// What `choose` found: the work per pixel (Solver::work) of searching each pixel and
-/// of the chosen method, and the shortlist length of the chosen tiles.
+/// How to render the grid (re, im): the method, whether by sphere decoding, and the
+/// predicted work per pixel relative to searching every pixel without it (1 for Rows).
+fn choose(plan: &Plan, re: &[f64], im: &[f64]) -> (Method, bool, f64) {
+    let c = costs(plan, re, im);
+    (c.method, c.sphere, c.chosen / c.rows)
+}
+
+/// What `choose` found: the work per pixel (Solver::work) of searching each pixel
+/// without sphere decoding (Plan::steps where that wasn't measured) and of the chosen
+/// method, and the shortlist length of the chosen tiles.
 struct Costs {
     method: Method,
+    /// by sphere decoding
+    sphere: bool,
     rows: f64,
     chosen: f64,
     #[allow(dead_code)] // printed by bench_auto
     shortlist: usize,
+}
+
+/// The cheaper of searching with and without sphere decoding (see `measure`). Without
+/// it isn't measured where sphere decoding's search is clearly cheaper than its typical
+/// one: then sphere decoding wins with every method, since the shortlists are the same.
+fn costs(plan: &Plan, re: &[f64], im: &[f64]) -> Costs {
+    let (w, h) = (re.len(), im.len());
+    if plan.legacy || w < 2 * SIDES[0] || h < 2 * SIDES[0] {
+        return Costs { method: Method::Rows, sphere: false, rows: 1.0, chosen: 1.0, shortlist: 0 };
+    }
+    let sp = (plan.sphere && sphere_promising(plan, re, im)).then(|| measure(plan, re, im, true));
+    match sp {
+        Some(s) if s.rows * SPHERE_CLEAR < plan.steps() => Costs { rows: plan.steps().max(s.chosen), ..s },
+        _ => {
+            let c = measure(plan, re, im, false);
+            match sp {
+                Some(s) if s.chosen < c.chosen => Costs { rows: c.rows, ..s },
+                _ => c,
+            }
+        }
+    }
+}
+
+/// The pixel spacing of the grid, and the point where costs are measured: its middle,
+/// or a quarter of the way across if the view holds 0. Searches right next to 0 are
+/// unlike the rest of such a view (high powers vanish there), and 0 itself needs no
+/// search (p(0) = c0).
+fn sample_point(re: &[f64], im: &[f64]) -> (f64, C64) {
+    let (w, h) = (re.len(), im.len());
+    let px = ((re[w - 1] - re[0]).abs() / (w - 1) as f64).max((im[0] - im[h - 1]).abs() / (h - 1) as f64);
+    let spans = |a: &[f64]| a[0].min(a[a.len() - 1]) <= 0.0 && a[0].max(a[a.len() - 1]) >= 0.0;
+    let mut x0 = C64::new(re[w / 2], im[h / 2]);
+    if spans(re) && spans(im) {
+        x0 = C64::new(re[w / 4], im[h / 4]);
+    }
+    if x0.re == 0.0 && x0.im == 0.0 {
+        x0 = C64::new(re[w / 3], im[h / 3]);
+    }
+    (px, x0)
+}
+
+/// Whether sphere decoding is worth measuring here: one search of it, from the previous
+/// pixel's polynomial, costs less than SPHERE_CLEAR times the other searches' typical
+/// one. (Where it costs more, as right next to 0, the other searches nearly always win,
+/// and measuring it in full would take longer than they save.)
+fn sphere_promising(plan: &Plan, re: &[f64], im: &[f64]) -> bool {
+    let (px, x0) = sample_point(re, im);
+    let mut solver = Solver::new(plan).with_sphere(true);
+    let mut prev = vec![0; plan.nterms];
+    let mut out = prev.clone();
+    solver.solve(x0, Some(&plan.any_poly()), &mut prev);
+    let start = solver.work;
+    solver.solve(C64::new(x0.re + px, x0.im), Some(&prev), &mut out);
+    ((solver.work - start) as f64) < SPHERE_CLEAR * plan.steps()
 }
 
 /// Measures, in the middle of the view, the work of searching a few pixels one after
@@ -1566,19 +1682,11 @@ struct Costs {
 /// pixels, and each pixel then checks the shortlist. The cheapest is taken if it
 /// clearly beats searching every pixel. Work is counted, not timed, so the choice
 /// depends only on the plan and the grid and every render of a view comes out the same.
-fn costs(plan: &Plan, re: &[f64], im: &[f64]) -> Costs {
+fn measure(plan: &Plan, re: &[f64], im: &[f64], sphere: bool) -> Costs {
     let (w, h, t) = (re.len(), im.len(), plan.nterms);
-    let rows_only = |rows| Costs { method: Method::Rows, rows, chosen: rows, shortlist: 0 };
-    if plan.legacy || w < 2 * SIDES[0] || h < 2 * SIDES[0] {
-        return rows_only(1.0);
-    }
-    let px = ((re[w - 1] - re[0]).abs() / (w - 1) as f64).max((im[0] - im[h - 1]).abs() / (h - 1) as f64);
-    // the middle of the view (X0 = 0 has no shortlist: p(0) = c0)
-    let mut x0 = C64::new(re[w / 2], im[h / 2]);
-    if x0.re == 0.0 && x0.im == 0.0 {
-        x0 = C64::new(re[w / 3], im[h / 3]);
-    }
-    let mut solver = Solver::new(plan);
+    let rows_only = |rows| Costs { method: Method::Rows, sphere, rows, chosen: rows, shortlist: 0 };
+    let (px, x0) = sample_point(re, im);
+    let mut solver = Solver::new(plan).with_sphere(sphere);
     let warm = plan.any_poly();
     let (mut out, mut prev) = (vec![0; t], vec![0; t]);
 
@@ -1600,19 +1708,35 @@ fn costs(plan: &Plan, re: &[f64], im: &[f64]) -> Costs {
         }
         // a tile's searches, as Tiler::tile does them
         solver.skip = 0;
+        solver.sphere.forget();
         let start = solver.work;
         let r0 = solver.solve(x0, Some(&warm), &mut out);
         if solver.direct {
-            break; // the lattice search gives up here, so tiles would search each pixel
+            break; // the lattice search gives up here (or sphere decoding did), so tiles would search each pixel
         }
         let hd = (side - 1) as f64 * px * std::f64::consts::FRAC_1_SQRT_2;
         let a = x0.norm2().sqrt() + hd;
         let reach = (r0 + 2.0 * plan.slope(a) * hd) * (1.0 + 1e-9) + 2.0 * plan.tol_upto(a);
         hits.clear();
+        let before_collect = solver.work;
         let fits = solver.collect(x0, reach, CHOOSE_CAP, &mut hits);
-        let searches = (solver.work - start) as f64;
-        if !fits || searches / ((side * side) as f64) > rows {
-            break; // too many polynomials, or the searches alone cost more than searching each pixel
+        let (searches, collect) = ((solver.work - start) as f64, (solver.work - before_collect) as f64);
+        let px_side = (side * side) as f64;
+        let checking = EVAL_PER_TERM * (hits.len()) as f64 + TILE_PIXEL;
+        if !fits || collect / px_side > rows || checking > rows {
+            // too many polynomials, or the collect or checking the shortlist alone costs
+            // more than searching each pixel (and bigger tiles only cost more)
+            break;
+        }
+        if searches / px_side > rows {
+            // With the centre search, the searches cost more than searching each pixel.
+            // Sphere decoding's centre search starts from scratch, so it costs much more than
+            // a pixel's (which starts from its neighbour's lattice), and bigger tiles share
+            // it more: try them. Otherwise a search grows as fast as that.
+            if sphere {
+                continue;
+            }
+            break;
         }
         let n = hits.len() / t;
         let cost = searches / (side * side) as f64 + EVAL_PER_TERM * (t * n) as f64 + TILE_PIXEL;
@@ -1624,7 +1748,7 @@ fn costs(plan: &Plan, re: &[f64], im: &[f64]) -> Costs {
         // tiles elsewhere in the view may need longer shortlists: allow some slack
         // before quartering them
         Some((cost, side, n)) if cost * TILE_MARGIN < rows => {
-            Costs { method: Method::Tiles { side, cap: (4 * n).clamp(1024, CHOOSE_CAP) }, rows, chosen: cost, shortlist: n }
+            Costs { method: Method::Tiles { side, cap: (4 * n).clamp(1024, CHOOSE_CAP) }, sphere, rows, chosen: cost, shortlist: n }
         }
         _ => rows_only(rows),
     }
@@ -1633,7 +1757,7 @@ fn costs(plan: &Plan, re: &[f64], im: &[f64]) -> Costs {
 /// Rough search work per pixel to render the grid (re, im), in the units of
 /// Plan::steps: less than steps() where tiles share the search. Runs a few searches.
 pub fn work_per_pixel(plan: &Plan, re: &[f64], im: &[f64]) -> f64 {
-    plan.steps() * choose(plan, re, im).1.min(1.0)
+    plan.steps() * choose(plan, re, im).2.min(1.0)
 }
 
 /// One thread's renderer.
@@ -1650,8 +1774,8 @@ struct Tiler<'a> {
 }
 
 impl<'a> Tiler<'a> {
-    fn new(plan: &'a Plan) -> Tiler<'a> {
-        Tiler { solver: Solver::new(plan), warm: plan.any_poly(), out: vec![0; plan.nterms], hits: Vec::new(), d0: Vec::new(), order: Vec::new() }
+    fn new(plan: &'a Plan, sphere: bool) -> Tiler<'a> {
+        Tiler { solver: Solver::new(plan).with_sphere(sphere), warm: plan.any_poly(), out: vec![0; plan.nterms], hits: Vec::new(), d0: Vec::new(), order: Vec::new() }
     }
 
     /// Searches each pixel of `rect`, writing to `res` and `co`, which hold the
@@ -1774,8 +1898,15 @@ impl<'a> Tiler<'a> {
     }
 }
 
-/// render_axes with the given method.
-fn render_with(
+/// render_axes with the given method, without sphere decoding.
+#[cfg(test)]
+fn render_with(plan: &Plan, re_axis: Vec<f64>, im_axis: Vec<f64>, threads: usize, cancel: &AtomicBool, rows_done: &AtomicUsize, method: Method) -> Option<Render> {
+    render_using(plan, re_axis, im_axis, threads, cancel, rows_done, method, false)
+}
+
+/// render_axes with the given method, by sphere decoding if `sphere`.
+#[allow(clippy::too_many_arguments)]
+fn render_using(
     plan: &Plan,
     re_axis: Vec<f64>,
     im_axis: Vec<f64>,
@@ -1783,6 +1914,7 @@ fn render_with(
     cancel: &AtomicBool,
     rows_done: &AtomicUsize,
     method: Method,
+    sphere: bool,
 ) -> Option<Render> {
     let (w, h, t) = (re_axis.len(), im_axis.len(), plan.nterms);
     let mut residual = vec![0.0f64; w * h];
@@ -1810,7 +1942,7 @@ fn render_with(
             let tx = tx.clone();
             let (next, rects, re_axis, im_axis) = (&next, &rects, &re_axis, &im_axis);
             s.spawn(move || {
-                let mut tiler = Tiler::new(plan);
+                let mut tiler = Tiler::new(plan, sphere);
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     if k >= rects.len() || cancel.load(Ordering::Relaxed) {
@@ -1820,6 +1952,7 @@ fn render_with(
                     // every piece starts afresh, so the result doesn't depend on which
                     // thread rendered what before it
                     tiler.solver.skip = 0;
+                    tiler.solver.sphere.forget();
                     let mut res = vec![0.0; rect.pixels()];
                     let mut co = vec![0i32; rect.pixels() * t];
                     match method {
@@ -1916,9 +2049,9 @@ mod tests {
     #[test]
     fn zero_root_gives_the_simplest_polynomial() {
         let plan = Plan::new(3, &co(CoefSet::Ints, 6, true, true), false).unwrap();
-        for method in [Method::Rows, Method::tiles(8)] {
+        for (method, sp) in [(Method::Rows, false), (Method::tiles(8), false), (Method::Rows, true), (Method::tiles(8), true)] {
             let (re, im) = Region::square(0.1, 0.4, 0.6, 24).axes();
-            let r = render_with(&plan, re.clone(), im.clone(), 2, &AtomicBool::new(false), &AtomicUsize::new(0), method).unwrap();
+            let r = render_using(&plan, re.clone(), im.clone(), 2, &AtomicBool::new(false), &AtomicUsize::new(0), method, sp).unwrap();
             let mut x_wins = 0;
             for (row, &y) in im.iter().enumerate() {
                 for (col, &x) in re.iter().enumerate() {
@@ -2092,8 +2225,8 @@ mod tests {
         // with orbs, (x² + 1)² wins around i
         let orbs = render_axes(&Plan::new(4, &Coefs::ints(3), false).unwrap(), re.clone(), im.clone(), 2, &AtomicBool::new(false), &AtomicUsize::new(0)).unwrap();
         assert!((0..w * h).any(|i| orbs.coeffs[i * 5..i * 5 + 5] == [1, 0, 2, 0, 1]));
-        for m in [Method::Rows, Method::tiles(3), Method::tiles(6)] {
-            let r = render_with(&plan, re.clone(), im.clone(), 2, &AtomicBool::new(false), &AtomicUsize::new(0), m).unwrap();
+        for (m, sp) in [Method::Rows, Method::tiles(3), Method::tiles(6)].into_iter().flat_map(|m| [(m, false), (m, true)]) {
+            let r = render_using(&plan, re.clone(), im.clone(), 2, &AtomicBool::new(false), &AtomicUsize::new(0), m, sp).unwrap();
             for row in 0..h {
                 for col in 0..w {
                     let i = row * w + col;
@@ -2144,6 +2277,202 @@ mod tests {
                 if want.len() > 2 {
                     let mut hits = Vec::new();
                     assert!(!solver.collect(x, r, 1, &mut hits));
+                }
+            }
+        }
+    }
+
+    /// Sphere decoding finds exactly the polynomials within a radius, and the same
+    /// minimum, as trying every polynomial: on and off the real axis, inside and outside
+    /// the unit circle, with radii holding a few polynomials and just the best one.
+    #[test]
+    fn sphere_matches_brute() {
+        let cases = [
+            (1, co(CoefSet::Ints, 9, true, false)),
+            (2, co(CoefSet::Ints, 20, true, false)),
+            (3, co(CoefSet::Ints, 7, true, true)),
+            (3, co(CoefSet::Primes, 11, false, false)),
+            (3, co(CoefSet::Odd, 11, true, false)),
+            (3, co(CoefSet::Squares, 36, true, true)),
+            (4, co(CoefSet::Ints, 5, true, false)),
+            (5, co(CoefSet::Ints, 3, true, true)),
+            (6, co(CoefSet::Ints, 2, true, false)),
+        ];
+        let points = [(-0.3, 0.8), (0.4, 1e-4), (0.4, 0.0), (-0.7, 0.0), (1.3, 0.5), (-0.62, 0.71), (0.05, -0.9), (-1.1, 0.2), (2.5, -0.3), (0.0, 1.0)];
+        let mut sp = sphere::Sphere::new();
+        for (order, coefs) in cases {
+            let plan = Plan::new(order, &coefs, false).unwrap();
+            let t = plan.nterms;
+            for &(re, im) in &points {
+                let x = C64::new(re, im);
+                let best = brute(&plan, x);
+                for r in [4.0 * best + 1e-3, best * (1.0 + 1e-6) + 1e-300] {
+                    // (polynomials within rounding of the radius may go either way)
+                    let (lo, hi) = (brute_within(&plan, x, r), brute_within(&plan, x, r + 1e-9));
+                    let mut hits = Vec::new();
+                    assert_eq!(sp.collect(&plan, x, r, 1 << 20, &mut hits), Some(true));
+                    let got = tidy(hits.chunks(t).map(|p| p.to_vec()).collect());
+                    assert!(lo.iter().all(|p| got.contains(p)) && got.iter().all(|p| hi.contains(p)), "order {order} {coefs:?} at {x:?}, r {r}: {got:?} vs {lo:?}");
+                    assert_eq!(got.len(), hits.len() / t, "one of p and -p");
+                }
+                let mut out = vec![0; t];
+                let d = sp.solve(&plan, x, &plan.any_poly(), &mut out).unwrap();
+                assert!((d - best).abs() <= 1e-12 * (1.0 + best), "solve: order {order} {coefs:?} at {x:?}: {d} vs {best}");
+            }
+        }
+    }
+
+    /// Sphere decoding against the current searches where brute force would be too
+    /// slow: higher max coefficients and deep radii.
+    #[test]
+    fn sphere_matches_collect() {
+        let cases = [(3, Coefs::ints(300)), (4, Coefs::ints(40)), (7, Coefs::ints(6)), (5, co(CoefSet::Odd, 31, true, false))];
+        let points = [(-0.62, 0.71), (0.2603648424543947, 0.9663687306646471), (0.53, 3e-6), (1.2, 0.4)];
+        let mut sp = sphere::Sphere::new();
+        for (order, coefs) in cases {
+            let plan = Plan::new(order, &coefs, false).unwrap();
+            let t = plan.nterms;
+            let mut solver = Solver::new(&plan);
+            for &(re, im) in &points {
+                let x = C64::new(re, im);
+                let mut out = vec![0; t];
+                let best = solver.solve(x, Some(&plan.any_poly()), &mut out);
+                let mut so = vec![0; t];
+                let d = sp.solve(&plan, x, &plan.any_poly(), &mut so).unwrap();
+                assert!((d - best).abs() <= 1e-12 * (1.0 + best), "solve: order {order} at {x:?}: {d} vs {best}");
+                for r in [best * 3.0, best * 30.0] {
+                    let mut hits = Vec::new();
+                    assert!(solver.collect(x, r, 1 << 20, &mut hits));
+                    let want = tidy(hits.chunks(t).map(|p| p.to_vec()).collect());
+                    let mut hits = Vec::new();
+                    assert_eq!(sp.collect(&plan, x, r, 1 << 20, &mut hits), Some(true));
+                    let got = tidy(hits.chunks(t).map(|p| p.to_vec()).collect());
+                    assert_eq!(got, want, "order {order} {coefs:?} at {x:?}, r {r}");
+                }
+            }
+        }
+    }
+
+    /// Renders by sphere decoding (pixel by pixel, each pixel starting from its
+    /// neighbour's reduced lattice, and in tiles) give the same residuals as the other
+    /// searches, over random views: orders 2 to 8, widths from 0.5 down to 1e-9.
+    #[test]
+    fn sphere_renders_match() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (w, h) = (20, 14);
+        // (ALGFRAC_SPHERE_VIEWS tries more)
+        let views = std::env::var("ALGFRAC_SPHERE_VIEWS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+        for k in 0..views {
+            let order = 2 + k % 7;
+            let max = [60, 30, 12, 8, 5, 3, 2][order - 2] * (1 + (rnd() * 4.0) as i32);
+            let set = [CoefSet::Ints, CoefSet::Ints, CoefSet::Odd, CoefSet::Primes][k % 4];
+            let coefs = co(set, max, k % 3 != 0, k % 5 == 0);
+            let plan = Plan::new(order, &coefs, false).unwrap();
+            let width = 0.5 * 10f64.powf(-8.0 * rnd() - 0.3);
+            let (cr, ci) = if k % 6 == 5 { (rnd() * 3.0 - 1.5, 0.0) } else { (rnd() * 3.0 - 1.5, rnd() * 1.6 - 0.8) };
+            let dx = width / (w - 1) as f64;
+            let re: Vec<f64> = (0..w).map(|c| cr + dx * (c as f64 - w as f64 / 2.0)).collect();
+            let im: Vec<f64> = (0..h).map(|r| ci - dx * (r as f64 - h as f64 / 2.0)).collect();
+            let go = |m, sp| render_using(&plan, re.clone(), im.clone(), 3, &AtomicBool::new(false), &AtomicUsize::new(0), m, sp).unwrap();
+            let want = go(Method::Rows, false);
+            for (m, sp) in [(Method::Rows, true), (Method::tiles(6), true)] {
+                let got = go(m, sp);
+                for r in 0..h {
+                    for c in 0..w {
+                        let tol = plan.tol_upto(re[c].hypot(im[r]));
+                        let (a, b) = (want.residual[r * w + c], got.residual[r * w + c]);
+                        assert!((a - b).abs() <= 4.0 * tol, "view {k}: order {order} {coefs:?} at {}+{}i (width {width:e}), {m:?}: {a} vs {b}", re[c], im[r]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sphere decoding against the current searches, per search: a row of pixels (each
+    /// starting from its neighbour's polynomial) and tile shortlists.
+    /// cargo test --release --lib bench_sphere -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_sphere() {
+        // (order, max, centre, half-height of a 1080-high view)
+        let cases = [
+            (7, 69, (-0.62, 0.71), 1e-8),
+            (3, 13522, (-0.62, 0.71), 1e-8),
+            (7, 69, (0.2603648424543947, 0.9663687306646471), 1e-8),
+            (3, 13522, (0.2603648424543947, 0.9663687306646471), 1e-8),
+            (5, 400, (-0.62, 0.71), 1e-8),
+            (4, 120, (-0.05232559147313382, 0.9869174583181698), 2e-4),
+            (4, 642, (-0.05232559147313382, 0.9869174583181698), 3e-6),
+            (3, 3000, (0.53, 0.05), 7e-6),
+            (3, 3000, (0.53, 3e-6), 5e-8),
+            (8, 10, (0.3, 0.7), 0.2),
+            (3, 32, (-0.3, 0.6), 0.5),
+        ];
+        for (order, max, (cr, ci), hh) in cases {
+            let plan = Plan::new(order, &Coefs::ints(max), false).unwrap();
+            let t = plan.nterms;
+            let px = 2.0 * hh / 1079.0;
+            let mut solver = Solver::new(&plan);
+            let mut sp = sphere::Sphere::new();
+            let x0 = C64::new(cr, ci);
+            let mut warm = vec![0; t];
+            let r0 = solver.solve(x0, Some(&plan.any_poly()), &mut warm);
+            // a row of pixels
+            let n = 16;
+            let (mut prev, mut out) = (warm.clone(), vec![0; t]);
+            let (w0, tm) = (solver.work, std::time::Instant::now());
+            let mut old_d = Vec::new();
+            for k in 1..=n {
+                old_d.push(solver.solve(C64::new(cr + k as f64 * px, ci), Some(&prev), &mut out));
+                prev.copy_from_slice(&out);
+            }
+            let (old_work, old_us) = ((solver.work - w0) as f64 / n as f64, tm.elapsed().as_secs_f64() * 1e6 / n as f64);
+            let mut prev = warm.clone();
+            let (n0, s0, tm) = (sp.nodes, sp.setup, std::time::Instant::now());
+            let mut agree = 0;
+            for k in 1..=n {
+                let d = sp.solve(&plan, C64::new(cr + k as f64 * px, ci), &prev, &mut out).unwrap();
+                agree += ((d - old_d[k - 1]).abs() <= 1e-12 * (1.0 + d)) as usize;
+                prev.copy_from_slice(&out);
+            }
+            let (nodes, setup, sp_us) = ((sp.nodes - n0) as f64 / n as f64, (sp.setup - s0) as f64 / n as f64, tm.elapsed().as_secs_f64() * 1e6 / n as f64);
+            let tm = std::time::Instant::now();
+            let w0 = sp.work();
+            sp.solve(&plan, x0, &plan.any_poly(), &mut out).unwrap();
+            let (fresh_w, fresh_us) = (sp.work() - w0, tm.elapsed().as_secs_f64() * 1e6);
+            println!(
+                "order {order}, max {max}, centre {cr}+{ci}i, half-height {hh:e}: steps {:.2e}, per pixel: current {old_work:.0} work {old_us:.1} us ({:.1} ns each); sphere {nodes:.0} nodes + {setup:.0} setup, {sp_us:.1} us ({:.1} ns per work), {agree}/{n} agree; from scratch {fresh_w} work {fresh_us:.0} us",
+                plan.steps(),
+                old_us * 1e3 / old_work,
+                sp_us * 1e3 / (nodes + setup / 8.0)
+            );
+            for side in [4, 8, 16, 32, 64] {
+                let h = (side - 1) as f64 * px * std::f64::consts::FRAC_1_SQRT_2;
+                let a = x0.norm2().sqrt() + h;
+                let reach = (r0 + 2.0 * plan.slope(a) * h) * (1.0 + 1e-9) + 2.0 * plan.tol_upto(a);
+                let cap = 1 << 18;
+                let mut hits = Vec::new();
+                let (w0, tm) = (solver.work, std::time::Instant::now());
+                let fits = solver.collect(x0, reach, cap, &mut hits);
+                let (ow, ous) = (solver.work - w0, tm.elapsed().as_secs_f64() * 1e6);
+                let old_n = hits.len() / t;
+                let mut hits = Vec::new();
+                let (w0, tm) = (sp.work(), std::time::Instant::now());
+                let sfits = sp.collect(&plan, x0, reach, cap, &mut hits);
+                let (sw, sus) = (sp.work() - w0, tm.elapsed().as_secs_f64() * 1e6);
+                println!(
+                    "   tile {side:2}: current {} polys, {ow:.2e} work, {ous:.0} us; sphere {} polys, {sw:.2e} nodes, {sus:.0} us",
+                    if fits { format!("{old_n}") } else { "over".into() },
+                    match sfits { Some(true) => format!("{}", hits.len() / t), Some(false) => "over".into(), None => "gave up".into() }
+                );
+                if !fits {
+                    break;
                 }
             }
         }
@@ -2212,6 +2541,11 @@ mod tests {
             (3, co(CoefSet::Ints, 2327, true, true), (0.2604, 0.9664), 2.0 * 1e-5 / 1079.0 * 47.0),
             // hugging the real axis, with some tiles off it
             (3, Coefs::ints(60), (0.37, 2e-5), 1e-4),
+            // higher orders, outside the unit circle, and on the real axis
+            (7, Coefs::ints(6), (-0.62, 0.71), 1e-5),
+            (5, co(CoefSet::Odd, 31, true, false), (0.2604, 0.9664), 1e-6),
+            (6, co(CoefSet::Ints, 4, true, true), (1.1, 0.3), 1e-4),
+            (4, Coefs::ints(30), (0.53, 0.0), 1e-5),
         ];
         let (w, h) = (48, 40);
         for (order, coefs, (cr, ci), width) in views {
@@ -2220,9 +2554,12 @@ mod tests {
             let dx = width / (w - 1) as f64;
             let re: Vec<f64> = (0..w).map(|c| cr + dx * (c as f64 - w as f64 / 2.0)).collect();
             let im: Vec<f64> = (0..h).map(|r| ci - dx * (r as f64 - h as f64 / 2.0)).collect();
-            let go = |m| render_with(&plan, re.clone(), im.clone(), 4, &AtomicBool::new(false), &AtomicUsize::new(0), m).unwrap();
-            let rows = go(Method::Rows);
-            let methods = [Method::tiles(3), Method::tiles(6), Method::tiles(16), Method::Tiles { side: 24, cap: 64 }, choose_method(&plan, &re, &im)];
+            let go = |(m, sp)| render_using(&plan, re.clone(), im.clone(), 4, &AtomicBool::new(false), &AtomicUsize::new(0), m, sp).unwrap();
+            let rows = go((Method::Rows, false));
+            let mut methods = vec![choose_method(&plan, &re, &im), (Method::Rows, true)];
+            for m in [Method::tiles(3), Method::tiles(6), Method::tiles(16), Method::Tiles { side: 24, cap: 64 }] {
+                methods.extend([(m, false), (m, true)]);
+            }
             for m in methods {
                 let tiles = go(m);
                 let mut differ = 0;
@@ -2241,8 +2578,9 @@ mod tests {
         }
     }
 
-    /// At the density auto chooses, deep views with large max coefficients use tiles,
-    /// and views near the real axis (where tiles would cost more) don't.
+    /// At the density auto chooses, deep views with large max coefficients use tiles
+    /// without sphere decoding, but not near the real axis (where tiles would cost more).
+    /// With it, they all cost a small part of searching each pixel without it.
     #[test]
     fn auto_density_uses_tiles() {
         use crate::common::choose_auto;
@@ -2264,12 +2602,13 @@ mod tests {
             let dx = 2.0 * hw / 1079.0;
             let re: Vec<f64> = (0..256).map(|c| cr + dx * (c as f64 - 128.0)).collect();
             let im: Vec<f64> = (0..144).map(|r| ci - dx * (r as f64 - 72.0)).collect();
-            let (m, ratio) = choose(&plan, &re, &im);
-            assert_eq!(matches!(m, Method::Tiles { .. }), want, "order {order} max {} at {cr}+{ci}i, half-height {hw}: {m:?}", coefs.max);
-            if want {
-                assert!(ratio < 0.2, "order {order} max {}: tiles predicted only {:.1}x faster", coefs.max, 1.0 / ratio);
-                assert!(work_per_pixel(&plan, &re, &im) < 0.2 * plan.steps());
-            }
+            // without sphere decoding: tiles, except near the real axis
+            let old = measure(&plan, &re, &im, false);
+            assert_eq!(matches!(old.method, Method::Tiles { .. }), want, "order {order} max {} at {cr}+{ci}i, half-height {hw}: {:?}", coefs.max, old.method);
+            // now (by sphere decoding) a small part of the work of searching each pixel the old way
+            let (m, sp, ratio) = choose(&plan, &re, &im);
+            assert!(sp && ratio < 0.02, "order {order} max {} at {cr}+{ci}i: {m:?}, sphere {sp}, only {:.1}x faster", coefs.max, 1.0 / ratio);
+            assert!(work_per_pixel(&plan, &re, &im) < 0.02 * plan.steps());
         }
     }
 
@@ -2284,10 +2623,10 @@ mod tests {
             let dx = width / (w - 1) as f64;
             let re: Vec<f64> = (0..w).map(|c| cr + dx * (c as f64 - w as f64 / 2.0)).collect();
             let im: Vec<f64> = (0..h).map(|r| ci - dx * (r as f64 - h as f64 / 2.0)).collect();
-            for m in [Method::Rows, Method::tiles(8)] {
-                let go = |threads| render_with(&plan, re.clone(), im.clone(), threads, &AtomicBool::new(false), &AtomicUsize::new(0), m).unwrap();
+            for (m, sp) in [(Method::Rows, false), (Method::tiles(8), false), (Method::Rows, true), (Method::tiles(8), true)] {
+                let go = |threads| render_using(&plan, re.clone(), im.clone(), threads, &AtomicBool::new(false), &AtomicUsize::new(0), m, sp).unwrap();
                 let (a, b) = (go(1), go(5));
-                assert!(a.coeffs == b.coeffs && a.residual == b.residual, "{coefs:?} at {cr}+{ci}i, {m:?}");
+                assert!(a.coeffs == b.coeffs && a.residual == b.residual, "{coefs:?} at {cr}+{ci}i, {m:?}, sphere {sp}");
             }
         }
     }
@@ -2308,17 +2647,17 @@ mod tests {
                 let dx = width / 1279.0;
                 let re: Vec<f64> = (0..1280).map(|c| cr + dx * (c as f64 - 640.0)).collect();
                 let im: Vec<f64> = (0..720).map(|r| ci - dx * (r as f64 - 360.0)).collect();
-                let m = choose_method(&plan, &re, &im);
+                let (m, sp) = choose_method(&plan, &re, &im);
                 let (rows, cancel, done) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicBool::new(false));
                 let t = std::time::Instant::now();
                 thread::scope(|sc| {
                     sc.spawn(|| {
                         while !done.load(Ordering::Relaxed) && t.elapsed().as_secs_f64() < 30.0 {
-                            thread::sleep(std::time::Duration::from_millis(100));
+                            thread::sleep(std::time::Duration::from_millis(5));
                         }
                         cancel.store(true, Ordering::Relaxed);
                     });
-                    render_with(&plan, re.clone(), im.clone(), threads, &cancel, &rows, m);
+                    render_using(&plan, re.clone(), im.clone(), threads, &cancel, &rows, m, sp);
                     done.store(true, Ordering::Relaxed);
                 });
                 let (secs, got) = (t.elapsed().as_secs_f64(), rows.load(Ordering::Relaxed));
@@ -2356,8 +2695,8 @@ mod tests {
             };
             for &method in methods {
                 let t = std::time::Instant::now();
-                let method = method.unwrap_or_else(|| choose_method(&plan, &re, &im));
-                let r = render_with(&plan, re.clone(), im.clone(), threads, &AtomicBool::new(false), &AtomicUsize::new(0), method).unwrap();
+                let (method, sp) = method.map_or_else(|| choose_method(&plan, &re, &im), |m| (m, false));
+                let r = render_using(&plan, re.clone(), im.clone(), threads, &AtomicBool::new(false), &AtomicUsize::new(0), method, sp).unwrap();
                 let secs = t.elapsed().as_secs_f64();
                 let per = secs / (w * h) as f64;
                 let mean = r.residual.iter().sum::<f64>() / r.residual.len() as f64;
@@ -2385,9 +2724,9 @@ mod tests {
                 let im: Vec<f64> = (0..h).map(|r| ci - dx * (r as f64 - h as f64 / 2.0)).collect();
                 let time = |m: Option<Method>| {
                     let t = std::time::Instant::now();
-                    let m = m.unwrap_or_else(|| choose_method(&plan, &re, &im));
-                    render_with(&plan, re.clone(), im.clone(), threads, &AtomicBool::new(false), &AtomicUsize::new(0), m).unwrap();
-                    (m, t.elapsed().as_secs_f64())
+                    let (m, sp) = m.map_or_else(|| choose_method(&plan, &re, &im), |m| (m, false));
+                    render_using(&plan, re.clone(), im.clone(), threads, &AtomicBool::new(false), &AtomicUsize::new(0), m, sp).unwrap();
+                    ((m, sp), t.elapsed().as_secs_f64())
                 };
                 let ((_, rows), (m, auto)) = (time(Some(Method::Rows)), time(None));
                 let forced: Vec<String> = [16, 32, 64].iter().map(|&s| format!("{s}: {:.3}", time(Some(Method::tiles(s))).1)).collect();
@@ -2396,10 +2735,10 @@ mod tests {
         }
     }
 
-    /// Times views along two zooms with auto max coefficients (an order 4 one and an
-    /// order 3 one, each at the max coefficient auto picks for a 1080p frame): pixel by
-    /// pixel, the automatic choice, and forced tile sizes, with the shortlist size at
-    /// the middle tile.
+    /// Times views along zooms with auto max coefficients (orders 4, 3, 5 and 7, each at
+    /// the max coefficient auto picks for a 1080p frame), scaled up from strips to a 1080p
+    /// frame: pixel by pixel (where that's quick enough), the best method without sphere
+    /// decoding (as before it), and the automatic choice now.
     /// cargo test --release --lib bench_auto -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -2407,13 +2746,19 @@ mod tests {
         use crate::common::choose_auto;
         use crate::density::Predictor;
         let threads = thread::available_parallelism().map_or(4, |n| n.get());
-        let paths: [(usize, (f64, f64), &[f64]); 2] = [
+        let paths: [(usize, (f64, f64), &[f64]); 4] = [
             (4, (-0.05232559147313382, 0.9869174583181698), &[0.2, 2e-2, 2e-3, 2e-4, 2e-5, 3e-6]),
             (3, (0.2603648424543947, 0.9663687306646471), &[0.19, 1e-3, 1e-5, 1e-6, 1e-7]),
+            (5, (-0.62, 0.71), &[0.2, 1e-2, 1e-4, 1e-6, 1e-8]),
+            (7, (-0.62, 0.71), &[0.2, 1e-2, 1e-4, 1e-6, 1e-8]),
         ];
         let frame = 1920.0 * 1080.0;
         let mut pred = Predictor::new();
+        let only: Option<usize> = std::env::var("ALGFRAC_BENCH_ORDER").ok().and_then(|s| s.parse().ok());
         for (order, (cr, ci), hws) in paths {
+            if only.is_some_and(|o| o != order) {
+                continue;
+            }
             for &hw in hws {
                 // a 1920 x 1080 frame of half-height hw
                 let hx = hw * 16.0 / 9.0;
@@ -2426,49 +2771,33 @@ mod tests {
                     ((0..w).map(|c| cr + dx * (c as f64 - w as f64 / 2.0)).collect(), (0..h).map(|r| ci - dx * (r as f64 - h as f64 / 2.0)).collect())
                 };
                 // microseconds per pixel
-                let time = |m: Method, (re, im): (Vec<f64>, Vec<f64>)| {
+                let time = |m: Method, sp: bool, (re, im): (Vec<f64>, Vec<f64>)| {
                     let px = (re.len() * im.len()) as f64;
                     let t = std::time::Instant::now();
-                    render_with(&plan, re, im, threads, &AtomicBool::new(false), &AtomicUsize::new(0), m).unwrap();
+                    render_using(&plan, re, im, threads, &AtomicBool::new(false), &AtomicUsize::new(0), m, sp).unwrap();
                     t.elapsed().as_secs_f64() / px * 1e6
                 };
                 let (re, im) = axes(384, 96);
+                let t = std::time::Instant::now();
                 let c = costs(&plan, &re, &im);
-                let auto = c.method;
-                let rows = time(Method::Rows, axes(96, 24));
-                let chosen = time(auto, axes(384, 96));
+                let choose_ms = t.elapsed().as_secs_f64() * 1e3;
+                let old = measure(&plan, &re, &im, false);
+                let rows = if plan.steps() < 2e5 { format!("{:.1} s", time(Method::Rows, false, axes(96, 24)) * frame * 1e-6) } else { "-".into() };
+                let before = time(old.method, false, axes(384, 96));
+                let now = time(c.method, c.sphere, axes(384, 96));
                 println!(
-                    "order {order}, half-height {hw:e}, max {}: {:.2e} steps; rows {rows:.2} us/px (1080p {:.1} s), {auto:?} {chosen:.2} us/px (1080p {:.1} s)",
+                    "order {order}, half-height {hw:e}, max {}: {:.2e} steps; 1080p: pixel by pixel {rows}, before {:?} {:.2} s, now {:?}{} {:.3} s ({:.0}x faster; choosing took {choose_ms:.0} ms)",
                     coefs.max,
                     plan.steps(),
-                    rows * frame * 1e-6,
-                    chosen * frame * 1e-6
+                    old.method,
+                    before * frame * 1e-6,
+                    c.method,
+                    if c.sphere { " by sphere decoding" } else { "" },
+                    now * frame * 1e-6,
+                    before / now
                 );
-                println!(
-                    "   work per pixel: rows {:.0} ({:.2} ns each), chosen {:.0} (predicted {:.1}x, got {:.1}x), shortlist {}",
-                    c.rows,
-                    rows * 1e3 / c.rows,
-                    c.chosen,
-                    c.rows / c.chosen,
-                    rows / chosen,
-                    c.shortlist
-                );
-                // the shortlist at the middle of a tile of each size, and the time
-                let mut solver = Solver::new(&plan);
-                let x0 = C64::new(cr, ci);
-                let mut out = vec![0; plan.nterms];
-                let r0 = solver.solve(x0, Some(&plan.any_poly()), &mut out);
-                let mut line = String::new();
-                for side in [6, 8, 12, 16, 24, 32, 48] {
-                    let h = (side - 1) as f64 * dx * std::f64::consts::FRAC_1_SQRT_2;
-                    let a = x0.norm2().sqrt() + h;
-                    let reach = (r0 + 2.0 * plan.slope(a) * h) * (1.0 + 1e-9) + 2.0 * plan.tol_upto(a);
-                    let mut hits = Vec::new();
-                    let n = if solver.collect(x0, reach, 1 << 18, &mut hits) { format!("{}", hits.len() / plan.nterms) } else { "over".into() };
-                    let us = time(Method::Tiles { side, cap: 1 << 16 }, axes(384, 96));
-                    line += &format!("  {side}: {us:.2} us/px ({n} polys)");
-                }
-                println!("   tiles{line}");
+                let sp = measure(&plan, &re, &im, true);
+                println!("   predicted work per pixel: before {:.0}, sphere decoding {:?} {:.0} (rows {:.0}); time per unit: before {:.1} ns, now {:.1} ns", old.chosen, sp.method, sp.chosen, sp.rows, before * 1e3 / old.chosen, now * 1e3 / c.chosen);
             }
         }
     }
@@ -2523,7 +2852,7 @@ mod tests {
         let re: Vec<f64> = (0..w).map(|c| cr + px * ((780 + c) as f64 - 959.5)).collect();
         let im: Vec<f64> = (0..h).map(|r| ci - px * ((120 + r) as f64 - 539.5)).collect();
         let threads = thread::available_parallelism().map_or(4, |n| n.get());
-        let auto = choose_method(&plan, &re, &im);
+        let auto = choose_method(&plan, &re, &im).0;
         println!("max {max}, pixel {px:e}, automatic method {auto:?}");
         let mut renders = Vec::new();
         for m in [Method::Rows, auto] {

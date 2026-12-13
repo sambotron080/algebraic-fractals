@@ -51,7 +51,8 @@ Rust GNU toolchain doesn't include them.
 ## How the code fits together
 DEVELOPER.md has the full table. In brief:
 - **`src/engine.rs`:** the search for the simplest polynomial at each pixel (meet in the
-  middle, lattice search, tiles). It is the speed-critical core, and its results must
+  middle, lattice search, tiles, and sphere decoding in `src/engine/sphere.rs`, chosen
+  per view by counted work). It is the speed-critical core, and its results must
   match a brute-force search exactly. Tests check this; keep them passing and add one
   for any new search option.
 - **`src/lines.rs`:** lines of stars. It finds planes of polynomials (all a·p + b·q),

@@ -63,7 +63,7 @@ Without an Apple Developer ID ($99 a year) the app can't be notarised, so on oth
 
 ### Releases on GitHub
 
-A version tag (`v0.3.0`, …) runs [.github/workflows/release.yml](../.github/workflows/release.yml): it runs the tests and builds the Windows zip (on GitHub's Windows machines, with the MSVC toolchain and a statically linked C runtime) and the macOS zip (with `build-mac.sh`), then attaches both to a **draft** release to check and publish by hand. So Mac builds don't need a Mac. [ci.yml](../.github/workflows/ci.yml) runs the tests on Windows, macOS and Linux on every push.
+A version tag (`v0.3.0`, …) runs [.github/workflows/release.yml](../.github/workflows/release.yml): it runs the tests and builds the Windows zip (on GitHub's Windows machines, with the MSVC toolchain and a statically linked C runtime) and the macOS zip (with `build-mac.sh`), then publishes them as a release, with the two Windows programs also attached as bare .exe files. So Mac builds don't need a Mac. [ci.yml](../.github/workflows/ci.yml) runs the tests on Windows, macOS and Linux on every push.
 
 **Tests.** Run `cargo test --release --lib --bins`. (Plain `cargo test` also tries to run the formulas in the doc comments as code.) See [Accuracy](#accuracy) for what they check.
 
@@ -73,7 +73,8 @@ A version tag (`v0.3.0`, …) runs [.github/workflows/release.yml](../.github/wo
 
 | file | contents |
 |---|---|
-| [src/engine.rs](../src/engine.rs) | the search: `Coefs` (which coefficients), `Plan`, the direct (`Walk`) and lattice (`LatWalk`) searches, the tiled renderer for deep views (`Tiler`), `Region`, `render()`, `render_axes()`, `Render`, tests. No dependencies. |
+| [src/engine.rs](../src/engine.rs) | the search: `Coefs` (which coefficients), `Plan`, the direct (`Walk`) and lattice (`LatWalk`) searches, the tiled renderer for deep views (`Tiler`), choosing the search and tile size (`costs`), `Region`, `render()`, `render_axes()`, `Render`, tests. No dependencies. |
+| [src/engine/sphere.rs](../src/engine/sphere.rs) | sphere decoding: the search over all the coefficients at once (LLL reduction and enumeration), used wherever it is cheaper. |
 | [src/colour.rs](../src/colour.rs) | turning a `Render` into RGB: what to plot (`ColourBy`), scaling (`Style`), colormaps, per-render `Stats`, `Levels` and `Scale` |
 | [src/saved.rs](../src/saved.rs) | saved locations' renders (`renders\<id>.afr`: "AFR1", the settings text it was shown with, then the render as a zlib-compressed `.algf`). A location's line in `locations.tsv` ends with its id; `common::store_groups` deletes the files no location refers to (`prune`). The explorer writes one in the background when a location is saved (`Explorer::keep_render`), and opening the location reads it in the background and takes on its search, shape, size, colours and number line (`Explorer::restore`), without letting auto order / max coefficient re-render it. About 0.2 s each way and 26 MB for a 1080 × 2400 order-5 render (`saved_size`). |
 | [src/transform.rs](../src/transform.rs) | the whole-image transforms shown instead of the picture (Fourier spectrum, autocorrelation, Radon, log-polar) and the DFT they use (radix 2 and Bluestein) |
@@ -187,7 +188,52 @@ That removes a factor of about `2M+1` from the work:
 
 The lattice goes on the two largest terms: powers 0 and 1 for `|X| ≤ 1`, and `n−1` and `n` for `|X| > 1`.
 
-**Where it struggles: near the real axis.** There the lattice is almost flat (its cell area is `|X|^(2j)·|Im X|`), so many table entries look close on the torus but have no lattice point inside the coefficient box. Each search therefore has a work budget equal to the direct search's cost. If it runs out, the pixel is redone with the direct search, and the next 16 pixels skip straight to it. The lattice search also needs a finite starting bound. Each pixel starts from its left neighbour's polynomial, and the first pixel of each row starts from 1 + x + … + xⁿ. That is always the same polynomial, so a view always renders the same way, whichever thread gets which row. `Plan::steps()` reports the typical work per pixel.
+**Where it struggles: near the real axis.** There the lattice is almost flat (its cell area is `|X|^(2j)·|Im X|`), so many table entries look close on the torus but have no lattice point inside the coefficient box. Each search therefore has a work budget equal to the direct search's cost. If it runs out, the pixel is redone with the direct search, and the next 16 pixels skip straight to it. The lattice search also needs a finite starting bound. Each pixel starts from its left neighbour's polynomial, and the first pixel of each row starts from 1 + x + … + xⁿ. That is always the same polynomial, so a view always renders the same way, whichever thread gets which row. `Plan::steps()` reports the typical work per pixel of these searches.
+
+### Sphere decoding: all the coefficients at once
+
+The lattice search solves two coefficients exactly, which removes one factor of `2M+1` from the work. That factor is worth a lot at order 3 (27 045 at `M` = 13 522) but little at order 7 (139 at `M` = 69). The views need about the same number of polynomials to keep the same star density (27 045⁴ ≈ 5×10¹⁷ and 139⁸ ≈ 1.4×10¹⁷), so deep views at high orders used to be far slower: a search costs about `(2M+1)^((n−1)/2)` steps. [`sphere.rs`](../src/engine/sphere.rs) applies the same idea to every coefficient at once, and its cost doesn't depend on `M`.
+
+**The lattice.** Each polynomial `c` is a point of the lattice spanned by the vectors
+
+```
+b_i = ( s_i·e_i ,  Re Xⁱ / R ,  Im Xⁱ / R ),     s_i = √(w / (n+1)) / M_i,     i = 0 … n
+```
+
+in `n + 3` dimensions, where `M_i` is the largest allowed `|c_i|`. Its squared length is `w·Σ(c_i/M_i)²/(n+1) + |p(X)|²/R²`. So every allowed polynomial with `|p(X)| ≤ R` lies in the ball of squared radius `w + 1`, and finding them all is a closest-points problem in `n + 1` dimensions.
+
+**Solving it.** The basis is **LLL-reduced**, which turns it into short, nearly square vectors: polynomials with small coefficients and small `|p(X)|`. Then **Schnorr–Euchner enumeration** lists the lattice points in the ball. It fixes one coordinate at a time, nearest first, and drops every branch that already lies outside the ball. Wireless receivers use the same method ("sphere decoding") in real time. Each point found is checked against the box and the allowed sets, and evaluated as the other searches do. The cost depends on the order, and on how many polynomials lie in the ball, but not on `M`.
+- **Searching for the best:** the radius shrinks to the best found so far, as in the other searches. Ties use the same rule.
+- **A poor start:** if the best found is 16× better than the start the lattice was reduced for, it starts again from there.
+- **Sign symmetry:** only one of `p` and `−p` is visited. The highest nonzero coordinate is kept positive.
+- **The weight** `w = max(1, (n − 1)/2)` balances the two parts, which keeps the ball small around the box and the disc.
+
+**Exact to rounding.** Deep views make `|p(X)|` up to 10¹⁰ times smaller than its terms, so the arithmetic is arranged carefully:
+- **Double-double values:** the `Re p` and `Im p` parts of each basis vector are recomputed from its integer coefficients in double-double arithmetic (about 32 digits). So the lattice is exact to f64 rounding, however much the terms cancel.
+- **Staged reduction:** from scratch, the reduction runs in stages of `R`, each a million times smaller than the last. So no vector ever spans more than about 10⁶ in scale, which f64 handles easily.
+- **Slack:** the ball's radius has a relative slack of 10⁻⁹, and the radius allows for the tie tolerance twice. The enumeration's rounding can therefore only add points, never lose one.
+- **Giving up:** if the numbers go wrong (a degenerate basis, or a coefficient too big for an integer), or the enumeration passes its budget, the search gives up and the pixel is searched the other way. The budget is about what the other searches would cost instead: `Plan::steps()` nodes for a search, and 16 × that for a collect (which a whole tile shares) and where the ball is flat. The ball is flat on and right next to the real axis, where `Im p(X)` can range over the box little more than the radius (`Sphere::flat`): there the other searches fall back to the direct one, which costs far more. When a search runs out of budget in a flat ball, it first tries once more from a closer start: it halves the radius on a log scale until it finds a polynomial within the budget, then searches from there. This keeps the first pixel of a row on the real axis quick, where the start from the simplest polynomials is far too wide.
+
+**Starting from the neighbour's lattice.** Neighbouring pixels have almost the same lattice. So each search starts from the last reduced basis when its radius is within 1000× of the last one, and LLL then needs only a few steps. That makes a search about 4× faster deep in. Every row and tile starts from scratch (`Sphere::forget`), so renders stay the same on any number of threads.
+
+**Measured, per search** (one thread, a row of pixels, each starting from its neighbour; views 1080 pixels high, `bench_sphere`):
+
+| view | max coefficient | lattice or direct search | sphere decoding |
+|---|---|---|---|
+| order 7 near −0.62 + 0.71i, half-height 10⁻⁸ | 69 | 5.4×10⁶ steps, 160 ms | 9 µs |
+| order 5, the same view | 400 | 1.3×10⁶ steps, 25 ms | 2.9 µs |
+| order 3, the same view | 13 522 | 5.4×10⁴ steps, 0.5 ms | 1.2 µs |
+| order 3 near 0.53 + 3×10⁻⁶ i (the real axis), half-height 5×10⁻⁸ | 3000 | 4.2×10⁴ steps (direct), 0.8 ms | 0.8 µs |
+| order 8 near 0.3 + 0.7i, half-height 0.2 | 10 | 2.1×10⁵ steps, 2.9 ms | 0.18 ms |
+| order 3 near −0.3 + 0.6i, half-height 0.5 | 32 | 161 steps, 2.4 µs | 1.8 µs |
+
+**Where it loses: long shortlists.** The ball is bigger than the box inside it, so a collect for a tile visits about 5–7 enumeration nodes per polynomial it finds at orders 3 and 4. In shallow views a collect is cheap anyway, and the other searches do better there. Which search to use is decided for each view, with the tile size (see below).
+
+**Tests.**
+- `sphere_matches_brute` compares collects and searches with trying every polynomial, at orders 1–6 with several coefficient sets, on and off the real axis.
+- `sphere_matches_collect` compares them with the other searches where brute force is too slow.
+- `sphere_renders_match` renders 40 random views (orders 2–8, widths down to 10⁻⁹) pixel by pixel and in tiles. It compares every residual with the other searches. With `ALGFRAC_SPHERE_VIEWS=600` it checked 168 000 pixels.
+- The render tests (tiles, hidden orbs, 0 as a root, thread counts) run with and without it.
 
 ### Mirror symmetry
 
@@ -201,20 +247,21 @@ Neighbouring pixels share most of their candidate polynomials. So [`render()`](.
 - every pixel `X` has a polynomial (X0's winner) with `|p(X)| ≤ r0 + L·h`;
 - so X's winner `w` has `|w(X0)| ≤ |w(X)| + L·h ≤ r0 + 2·L·h`.
 
-**The tile search.** `Solver::collect` is the ordinary search (lattice or direct) run with a fixed reach: it lists every polynomial with `|p(X0)| ≤ r0 + 2·L·h` (plus the tie tolerance), instead of shrinking the reach to the best one found.
+**The tile search.** `Solver::collect` is the ordinary search (sphere decoding, lattice or direct) run with a fixed reach: it lists every polynomial with `|p(X0)| ≤ r0 + 2·L·h` (plus the tie tolerance), instead of shrinking the reach to the best one found. Sphere decoding lists one of `p` and `−p`; the others may list both.
 
 **Checking the shortlist.** It is sorted by `|p(X0)|`. A pixel `X` evaluates the shortlist in that order and stops once `|p(X0)|` exceeds the best so far plus `L·|X − X0|` and three tie tolerances. Since `|p(X)| ≥ |p(X0)| − L·|X − X0|`, no later polynomial can win (or tie). Pixels near the centre stop after a few candidates. The answers are the same as searching every pixel, apart from exact ties.
 
-**Choosing the tile size** ([`costs`](../src/engine.rs)). The work is counted, not timed: `Solver::work` counts the table entries built and looked at, and the queries made. So the choice depends only on the plan and the grid, and every render of a view comes out the same.
-- **Pixel by pixel:** it searches 8 pixels in a row at the middle of the view, each starting from its neighbour's polynomial, as `Rows` does.
+**Choosing the search and the tile size** ([`costs`](../src/engine.rs), `measure`). The work is counted, not timed. `Solver::work` counts the table entries built and looked at and the queries made, plus sphere decoding's enumeration nodes and an eighth of its setup arithmetic, which take about as long each (measured: 9–16 ns each on one thread, against 6–31 ns for the other searches' steps). So the choice depends only on the plan and the grid, and every render of a view comes out the same.
+- **Pixel by pixel:** it searches 8 pixels in a row at the middle of the view, each starting from its neighbour's polynomial, as `Rows` does. In a view holding 0 it measures a quarter of the way across instead, since searches right next to 0 are unlike the rest (`sample_point`).
 - **Tiles:** for each side in 3, 4, 6, 8, 12, 16, 24, 32, 48, 64 it runs a tile's two searches at the middle (the centre search and the collect). Each side costs `searches / side² + 0.015 · terms · shortlist + 10` per pixel. The last two terms are measured costs of checking the shortlist, and other per-pixel work, in the same units.
-- **The choice:** the cheapest side wins if it's at least 1.25× cheaper than searching each pixel. The sizes stop being tried once the shortlist passes 131 072, once they're 4× past the cheapest, or where the lattice search gives up.
+- **The choice:** the cheapest side wins if it's at least 1.25× cheaper than searching each pixel. The sizes stop being tried once the shortlist passes 131 072, once they're 4× past the cheapest, where the search gives up, or where the collect or checking the shortlist alone costs more than searching each pixel. Where the two searches together cost more, bigger sizes are tried only with sphere decoding: its centre search starts from scratch, so bigger tiles share it more.
+- **Which search:** all this is measured with sphere decoding and without it, and the cheaper wins. First one sphere decoding search is tried (`sphere_promising`); if it costs over 8× `Plan::steps()`, as right next to 0, sphere decoding isn't measured further. Without it is not measured where a sphere decoding search costs under an eighth of `Plan::steps()`: then sphere decoding wins with every method, since the shortlists are the same.
 - **Overfull tiles:** a tile whose shortlist passes 4× the measured one is split in four, down to 2 × 2 pixels, which are searched pixel by pixel.
-- **Typical choices:** at auto's density this picks 6–8 px tiles in shallow views with small max coefficients, and 24–64 px tiles deep in, where a search costs 10⁵–10⁶ steps.
+- **Typical choices:** at auto's density, shallow views with small max coefficients get 6–8 px tiles without sphere decoding. Deeper in, sphere decoding wins: pixel by pixel at auto's density (each search starts from its neighbour's lattice, about 70–800 units measured), and 8–64 px tiles deep in at a fixed max coefficient (`bench_deep`), where whole tiles share a few polynomials.
 
-**Where tiles don't help.** Near the real axis, the lattice search gives up, and a collect by the direct search costs far more than searching each pixel. So the choice stops there. Any tile whose centre search had to use the direct search is searched pixel by pixel instead.
+**Near the real axis, without sphere decoding.** The lattice search gives up there, and a collect by the direct search costs far more than searching each pixel. So without sphere decoding the choice stops there, and any tile whose centre search had to use the direct search is searched pixel by pixel instead. Sphere decoding doesn't mind the real axis.
 
-**Same result on any number of threads.** Each row or tile starts with fresh solver state (the lattice search's "gave up nearby, skip it" countdown is reset). So which thread rendered what before doesn't change the result, and a paused video resumes with identical frames.
+**Same result on any number of threads.** Each row or tile starts with fresh solver state (the lattice search's "gave up nearby, skip it" countdown is reset, and sphere decoding forgets its last lattice). So which thread rendered what before doesn't change the result, and a paused video resumes with identical frames.
 
 ### Parallelism
 
@@ -330,7 +377,7 @@ With **🕹 Fly** on, `Explorer::fly` holds a `Flight`: the view on screen, sepa
 
 - **Moving:** each UI frame, `fly_step` reads the held keys and moves the view by [`fly_move`](../src/app/explore.rs): the pan is in frame heights a second (the same on a diagonal), the zoom a factor a second, both times egui's `stable_dt` (at most 0.1 s). While keys are held it asks for another frame at once.
 - **Tiles:** 128 × 128 samples on a fixed lattice. Tile (tx, ty) holds the samples at (gx·d, gy·d) for gx from 128·tx to 128·tx + 127, and the same for gy, so neighbouring tiles meet exactly (as with the video's [blocks](#zoom-videos)). They're drawn as textured rectangles with linear filtering, so they glide by fractions of a pixel.
-- **Levels:** all the tiles of a *level* have one spacing d, one search (order and max coefficient) and one colour scale (`colourise_into` with `Stats::values`), so they join without seams and nothing pops while panning.
+  - **A new level** is made for where the zoom will be once its screen is rendered (`lead_view`): the view zoomed on at the current rate for the time a level takes (twice that when zooming out, since it must cover the screen until the next one is done too), at most 2 times either way. It starts when that view's pixel size is 1.25 times the newest level's, either way (`LEVEL_STEP`), once that level covers the screen. So while zooming steadily, each level starts as the last one finishes, and it's at the right scale when it's drawn. With auto on, auto's choice is made for it on its worker thread, with the flight's own `Predictor`, since a new view takes about 50 ms.
   - **A new level** starts when the view's pixel size is 1.25 times the newest level's, either way (`LEVEL_STEP`), once that level covers the screen. Its spacing is half a step ahead of the zoom. With auto on, auto's choice is made for it on its worker thread, with the flight's own `Predictor`, since a new view takes about 50 ms.
   - **Its colour scale:** its first batch is the whole screen in one block. Its scale is the mean (`Scale::mix`) of that block's own scale and the previous level's.
   - **Fading in:** it's drawn once all its on-screen tiles are there, fading in over 0.2 s over the older level, which stays underneath for coverage. At most two levels are kept.
@@ -343,8 +390,8 @@ With **🕹 Fly** on, `Explorer::fly` holds a `Flight`: the view on screen, sepa
   - **Dropping:** tiles more than `RING + AHEAD` frame heights off screen are dropped.
 - **Speed:** `rate`, the samples a second the workers manage (a running average over about the last second), gives the 100% speeds (`max_rates`):
   - **Panning:** each frame height moved needs a strip the width of the frame and its ring, so the pan speed heading (ux, uy) is rate / (H·(|ux|·(H + H) + |uy|·(W + H))) frame heights a second.
-  - **Zooming:** ln 1.25 · rate / (W·H) a second, since each 1.25 times needs a frame's worth of samples.
-  - **Caps:** at most 3 frame heights and a 4 times zoom a second (`MAX_PAN`, `MAX_ZOOM`), so it stays easy to steer.
+  - **Zooming:** `ZOOM_STEP` = 1.6 times in the time a new level takes to render its screen, so the level drawn is magnified at most 1.6 times before the next replaces it. That time is measured: from making the level until its first batch (its whole screen) is back, including auto's choice and building the search tables (a running average). Until it's known, it's a frame's worth of samples at `rate`.
+  - **Caps:** at most 3 frame heights and a 16 times zoom a second (`MAX_PAN`, `MAX_ZOOM`), so it stays easy to steer.
   - **The slider** scales both. The first guess at `rate` comes from the last full render's time.
 - **The guard:** before each move, `uncovered` checks a grid of points over the new frame, one every 64 pixels and along every edge. Each must lie in a drawn level's tile or in the last render.
   - **What's tried:** the whole move, then only its pan, then only its zoom. The first that leaves nothing uncovered (or less uncovered than now) is taken.
@@ -361,6 +408,16 @@ With **🕹 Fly** on, `Explorer::fly` holds a `Flight`: the view on screen, sepa
   - **Auto max coefficient:** every frame was under 25 ms (a steady 60 frames a second) while panning diagonally for 3 s, zooming in for 2 s and out for 2 s. The view was never held back.
   - **Max coefficient 200,** where a full render takes about 1.9 s: also every frame under 25 ms. The view was held back at the edge of the rendered ground for 42 of the 180 frames of the pan, and no black showed.
   - **Before** (one render at a time, shifted), frames stalled for 70–130 ms whenever a render landed, and a black edge up to an eighth of a frame showed while moving.
+  - **Zoom speeds** (holding E for 3 s, then Q for 3 s, from the 512 × 512 or 1024 × 1024 view above with auto max coefficient):
+
+    | image, speed | zoom in, a second | zoom out, a second | before (in, out) |
+    |---|---|---|---|
+    | 512², 50% | 4.0 times | 4.0 times | 2 times, held by the cap then (4 times at 100%) |
+    | 512², 100% | 15.8 times | 14.0 times | 4 times, the cap then |
+    | 1024², 50% | 2.7 times | 2.6 times | 1.9 times, 1.6 times (measured over 2 s each) |
+    | 1024², 100% | 4.9 times | 3.4 times | not measured |
+
+    Before, each level was aimed only half a 1.25 step ahead, so zooming out kept stopping at the edge of the newest level. Now zooming out at 50% is never held back. At 100% on 1024² the view was held back for 28 frames of the 189 zooming in and 54 of 186 zooming out, still with nothing uncovered showing.
 
 ---
 
@@ -646,67 +703,81 @@ coeffs = np.frombuffer(b, "<i4", w * h * (order + 1), o).reshape(h, w, order + 1
 
 ## Performance
 
-12-core PC, 256×256 unless stated. "Brute force" is the number of polynomials per pixel that trying every one would need.
+12-core PC, 256×256 unless stated, timed with `algfrac` (which reports to the nearest 0.1 s). "Brute force" is the number of polynomials per pixel that trying every one would need. "Before" is version 0.4.1, without sphere decoding.
 
-| settings | brute force | algfrac |
-|---|---|---|
-| order 3, M 32 | 1.8×10⁷ | 0.1 s |
-| order 4, M 16 | 3.9×10⁷ | 0.2 s |
-| order 4, M 32 | 1.2×10⁹ | 0.7 s, 5 MB |
-| order 4, M 32, 1024×1024 | 1.2×10⁹ | 16 s |
-| order 5, M 12 | 2.4×10⁸ | 0.55 s |
-| order 6, M 8 | 4.1×10⁸ | 1.1 s |
-| order 8, M 4 | 3.9×10⁸ | 1.35 s |
-| order 8, M 10, centre 0.5+0.5i, half-width 1.5 | 7.6×10¹¹ | 2 min (≈ 550 px/s) |
-| order 8, M 10, 128×128 off the real axis (0.3+0.7i, half-width 0.2) | 7.6×10¹¹ | 7 s (direct search alone: 95 s) |
+| settings | brute force | before | now |
+|---|---|---|---|
+| order 3, M 32 | 1.8×10⁷ | 0.1 s | 0.1 s |
+| order 4, M 16 | 3.9×10⁷ | 0.3 s | 0.2 s |
+| order 4, M 32 | 1.2×10⁹ | 1.4–1.5 s | 0.9 s |
+| order 4, M 32, 1024×1024 | 1.2×10⁹ | 12.6 s | 8.3 s |
+| order 5, M 12 | 2.4×10⁸ | 0.2 s | 0.2 s |
+| order 6, M 8 | 4.1×10⁸ | 0.5 s | 0.3 s |
+| order 8, M 4 | 3.9×10⁸ | 0.6 s | 0.6 s |
+| order 8, M 10, centre 0.5+0.5i, half-width 1.5 | 7.6×10¹¹ | 103 s | 85 s |
+| order 8, M 10, 128×128 off the real axis (0.3+0.7i, half-width 0.2) | 7.6×10¹¹ | 6.3 s | 1.2 s |
 
-Before the lattice search was added, the order 4–8 rows took 2.3–6.7 s (3–6× longer). Time per pixel grows with the steps printed at start-up (and shown live in the GUI), but a lattice step costs more than a direct one, so compare steps only between similar settings. Views that cross or hug the real axis are slower, because the lattice search falls back to the direct search there.
+These wide views gain little: each pixel's best polynomial is far away, so there are many polynomials in the ball (see [Sphere decoding](#sphere-decoding-all-the-coefficients-at-once)). Before the lattice search was added, the order 4–8 rows took 3–6× longer. The steps printed at start-up (and shown in the GUI) are the work of the lattice and direct searches. Sphere decoding is usually far cheaper deep in, where `work_per_pixel` gives the real work.
 
 **Deep views** ([tiles](#tiles-one-search-per-tile)). Order 3, a 1280 × 720 frame of width 10⁻⁷, 12-core PC:
 
-| max coefficient 3000 | before | pixel by pixel now | tiles |
-|---|---|---|---|
-| centre −0.62 + 0.71i | ~23 min | 18 s | **0.03 s**, the same polynomial at all 921 600 pixels |
-| centre 0.53 + 3×10⁻⁶ i (near the real axis) | ~3.3 h | ~2 min | (not used: pixel by pixel) |
+| max coefficient 3000 | first version | pixel by pixel, lattice search | tiles, lattice search | now (sphere decoding) |
+|---|---|---|---|---|
+| centre −0.62 + 0.71i | ~23 min | 17 s | 0.03 s | **0.02 s** (64 px tiles), the same polynomial at all 921 600 pixels |
+| centre 0.53 + 3×10⁻⁶ i (near the real axis) | ~3.3 h | ~2 min | (not used: pixel by pixel) | **0.1 s** (pixel by pixel) |
 
-"Before" was dominated by the first pixel of each row, which used to start without a bound and so ran the direct search, building a 36-million-entry table. The table is now also allocated only when needed, instead of up front for every thread (860 MB each at max coefficient 3000).
+"First version" was dominated by the first pixel of each row, which used to start without a bound and so ran the direct search, building a 36-million-entry table. The table is now also allocated only when needed, instead of up front for every thread (860 MB each at max coefficient 3000).
 
-Speed-up from tiles over pixel by pixel, on a 384 × 96 strip of a 1280-wide view (whole frames gain more):
+Speed-up of the automatic choice over pixel by pixel with the lattice search, on a 384 × 96 strip of a 1280-wide view centred on −0.62 + 0.71i (`bench_deep`):
 
 | view width | 10⁻² | 10⁻³ | 10⁻⁴ | 10⁻⁵ | 10⁻⁶ | 10⁻⁷ | 10⁻⁹ |
 |---|---|---|---|---|---|---|---|
-| max coefficient 155 | 3× | 20× | 29× | 33× | 34× | 30× | 30× |
-| max coefficient 1000 | 1× (pixel by pixel) | 1.5× | 27× | 68× | 85× | 84× | 83× |
-| max coefficient 3000 | 1× (pixel by pixel) | 1× (pixel by pixel) | 4× | 52× | 122× | 142× | 155× |
+| max coefficient 155 | 7× | 20× | 26× | 29× | 28× | 31× | 33× |
+| max coefficient 1000 | 6× | 29× | 45× | 107× | 120× | 135× | 138× |
+| max coefficient 3000 | 15× | 16× | 85× | 118× | 299× | 255× | 290× |
 
-Run it with `cargo test --release --lib bench_deep -- --ignored --nocapture` (set `ALGFRAC_DEEP_MAX` for another max coefficient).
+Before sphere decoding, max coefficient 1000 and 3000 at widths 10⁻² to 10⁻³ gained nothing (they were searched pixel by pixel), and the deepest views gained 83× and 155×. On these small strips the deepest times are a few milliseconds, so those ratios vary by about 25% between runs. Run it with `cargo test --release --lib bench_deep -- --ignored --nocapture` (set `ALGFRAC_DEEP_MAX` for another max coefficient).
 
-**Zooms with auto max coefficient** (root density 4, so the stars stay equally dense). These views are along two real zoom paths, timed on 384 × 96 strips and scaled to a 1080p frame (`bench_auto`). Before the tile size was chosen by measured cost, every one of them was searched pixel by pixel. The old chooser expected tiles narrower than 8 px at this density.
+**Zooms with auto max coefficient** (root density 4, so the stars stay equally dense). These views are along four zoom paths, timed on 384 × 96 strips and scaled to a 1080p frame (`bench_auto`). "Before" is the best method without sphere decoding, as version 0.4.1 chose it.
 
-| view | max coefficient | pixel by pixel | tiles (chosen side) | faster by |
-|---|---|---|---|---|
-| order 4 near −0.052 + 0.987i, half-height 0.2 | 7 | 2.1 s | 0.5 s (6) | 4× |
-| … half-height 2×10⁻² | 19 | 8.6 s | 0.6 s (12) | 15× |
-| … 2×10⁻³ | 47 | 42 s | 0.9 s (16) | 44× |
-| … 2×10⁻⁴ | 120 | 4.3 min | 2.0 s (24) | 133× |
-| … 2×10⁻⁵ | 296 | 25 min | 5.8 s (48) | 257× |
-| … 3×10⁻⁶ | 642 | 1.8 h | 20 s (48) | 334× |
-| order 3 near 0.260 + 0.966i, half-height 0.19 | 17 | 0.9 s | 0.2 s (6) | 4× |
-| … 10⁻³ | 237 | 4.9 s | 0.4 s (12) | 14× |
-| … 10⁻⁵ | 2327 | 44 s | 1.5 s (16) | 29× |
-| … 10⁻⁶ | 7377 | 2.8 min | 5.1 s (16) | 33× |
-| … 10⁻⁷ | 23 808 | 14 min | 20 s (24) | 42× |
+| view | max coefficient | pixel by pixel, lattice search | before | now | faster by |
+|---|---|---|---|---|---|
+| order 4 near −0.052 + 0.987i, half-height 0.2 | 7 | 1.6 s | 0.45 s | 0.45 s | 1× |
+| … half-height 2×10⁻² | 19 | 6.3 s | 0.53 s | 0.47 s | 1.1× |
+| … 2×10⁻³ | 47 | 31 s | 0.80 s | 0.52 s | 1.5× |
+| … 2×10⁻⁴ | 120 | 3 min | 1.7 s | 0.45 s | 4× |
+| … 2×10⁻⁵ | 296 | 19 min | 5.5 s | 0.39 s | 14× |
+| … 3×10⁻⁶ | 642 | ~1.8 h | 19 s | 0.42 s | 45× |
+| order 3 near 0.260 + 0.966i, half-height 0.19 | 17 | 1.0 s | 0.23 s | 0.23 s | 1× |
+| … 10⁻³ | 237 | 4.0 s | 0.34 s | 0.30 s | 1.1× |
+| … 10⁻⁵ | 2327 | 35 s | 1.4 s | 0.29 s | 5× |
+| … 10⁻⁶ | 7377 | 2.2 min | 4.7 s | 0.38 s | 12× |
+| … 10⁻⁷ | 23 808 | 11 min | 18 s | 0.54 s | 34× |
+| order 5 near −0.62 + 0.71i, half-height 0.2 | 4 | 1.5 s | 0.41 s | 0.40 s | 1× |
+| … 10⁻² | 12 | 4.7 s | 0.65 s | 0.65 s | 1× |
+| … 10⁻⁴ | 56 | 88 s | 1.6 s | 0.68 s | 2× |
+| … 10⁻⁶ | 263 | | 14 s | 0.72 s | 20× |
+| … 10⁻⁸ | 1235 | | 151 s | 0.80 s | 188× |
+| order 7 near −0.62 + 0.71i, half-height 0.2 | 2 | 1.7 s | 0.48 s | 0.46 s | 1× |
+| … 10⁻² | 5 | 9.7 s | 1.25 s | 1.26 s | 1× |
+| … 10⁻⁴ | 16 | 4.6 min | 3.2 s | 1.8 s | 2× |
+| … 10⁻⁶ | 51 | | 41 s | 1.8 s | 23× |
+| … 10⁻⁸ | 162 | | 20 min | 2.2 s | 542× |
+
+With sphere decoding, a 1080p frame at this density takes about the same time however deep the zoom: 0.3–0.5 s at orders 3 and 4, 0.7–0.8 s at order 5 and about 2 s at order 7. Before, it grew with the max coefficient. Blank cells were too slow to time.
 
 Order 3 at the density auto would choose, 720p (`bench_huge`):
 
-| max coefficient | width | 0.71 above the axis | 0.05 above the axis |
-|---|---|---|---|
-| 3000 | 1.4×10⁻⁵ | 0.3 s | 1.9 s |
-| 10 000 | 1.2×10⁻⁶ | 0.7 s | 2.8 s |
-| 35 000 | 10⁻⁷ | 1.3 s | 4.3 s |
-| 100 000 | 1.2×10⁻⁸ | 1.7 s | 7.3 s |
+| max coefficient | width | 0.71 above the axis, before | now | 0.05 above the axis, before | now |
+|---|---|---|---|---|---|
+| 3000 | 1.4×10⁻⁵ | 0.3 s | 0.13 s | 1.9 s | 0.09 s |
+| 10 000 | 1.2×10⁻⁶ | 0.7 s | 0.16 s | 2.8 s | 0.10 s |
+| 35 000 | 10⁻⁷ | 1.3 s | 0.12 s | 4.3 s | 0.09 s |
+| 100 000 | 1.2×10⁻⁸ | 1.7 s | 0.13 s | 7.3 s | 0.09 s |
 
-Run them with `cargo test --release --lib bench_auto -- --ignored --nocapture` (and `bench_huge`).
+**Per search**, sphere decoding against the other searches: see [Sphere decoding](#sphere-decoding-all-the-coefficients-at-once) (`bench_sphere`).
+
+Run them with `cargo test --release --lib bench_auto -- --ignored --nocapture` (and `bench_huge`, `bench_sphere`; `ALGFRAC_BENCH_ORDER=7` runs one path of `bench_auto`).
 
 ## Accuracy
 
@@ -734,8 +805,8 @@ The results were checked pixel by pixel against an independent brute-force imple
 
 - **Deep zoom**: coordinates are `f64`, so below a half-width of about `10⁻¹² × |centre|` neighbouring pixels become indistinguishable and the image turns blocky.
 - **Table size**: tables are kept to 2²⁶ entries per thread (see [Meet in the middle](#meet-in-the-middle)). Above max coefficient 4095 at order 3, the direct search builds its table in chunks, which adds work.
-- **Exactly on the real axis** with large max coefficients, every pixel needs the direct search: about 4 minutes per pixel at max coefficient 10 000. So a view whose rows pass within about 10⁻⁹ of the axis gets very slow at large max coefficients.
-- **Near the real axis** the lattice search gives up and the slower direct search does the work (see [The lattice search](#the-lattice-search)). Exactly on the axis, `X` is real and only the direct search applies. Tiles don't help there either, so deep views hugging the axis with large max coefficients stay slow (about 2 minutes for a 720p frame at max coefficient 3000).
+- **Exactly on the real axis** views are slower than elsewhere, though far less than before sphere decoding. At 256 × 256, order 3 with max coefficient 3000, 10⁻⁷ wide and centred on e, takes 1.3 s (over 2 minutes before); order 5 with max coefficient 100, 10⁻⁶ wide, takes 9 s. There `|p(X)|` constrains only one direction, and the best residuals fall below the rounding tolerance, so many polynomials tie and all of them must be looked at.
+- **Right at a fraction with a small denominator** on the real axis, such as 0.53, the multiples of its polynomial (`100x − 53`) all tie at 0. At large max coefficients there are millions of them: sphere decoding gives up, and the direct search takes minutes per pixel, as before. The pixels around it are quick.
 - **Density predictions** are averages over the view. They don't see the holes around individual simple numbers, so a deep zoom into a hole holds fewer stars than predicted. Views exactly on the real axis at extreme zoom are least reliable, because the complex-root formula loses precision very close to the axis.
 - **Coefficient sets** must be symmetric about 0 (true for every `CoefSet`, with or without 0), because the sign-symmetry trick relies on it.
 - **Builds**: `build.ps1` is for 64-bit Windows and `build-mac.sh` for macOS 11+. Linux builds from source with `cargo build --release`, but no release builds are made for it.

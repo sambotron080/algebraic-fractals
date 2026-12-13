@@ -1,5 +1,5 @@
-# On a version tag (v0.3.0, ...): test, build the Windows and macOS downloads, and attach
-# them to a draft GitHub Release (publish it by hand once it looks right).
+# On a version tag (v0.3.0, ...): test, build the Windows and macOS downloads, and publish
+# them as a GitHub Release: the zips, plus the two Windows programs as bare .exe files.
 name: Release
 
 on:
@@ -29,10 +29,15 @@ jobs:
           Copy-Item target/release/algebraic-fractals.exe "dist/Algebraic Fractals.exe"
           Copy-Item target/release/algfrac.exe, docs/USER-GUIDE.md dist
           Compress-Archive -Path dist/* -DestinationPath "AlgebraicFractals-$v-windows-x64.zip"
+          # the programs on their own too, for those who'd rather not unzip
+          Copy-Item target/release/algebraic-fractals.exe "AlgebraicFractals-$v-windows-x64.exe"
+          Copy-Item target/release/algfrac.exe "algfrac-$v-windows-x64.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: AlgebraicFractals-*-windows-x64.zip
+          path: |
+            AlgebraicFractals-*-windows-x64.zip
+            *-windows-x64.exe
 
   macos:
     runs-on: macos-latest
@@ -58,5 +63,6 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
-          draft: true
-          files: artifacts/*.zip
+          files: |
+            artifacts/*.zip
+            artifacts/*.exe
